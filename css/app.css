@@ -114,6 +114,11 @@ body:has(.rest.on) .tmr{background:var(--s1);color:#fff}
 body.demo .top{background:color-mix(in srgb,var(--s2) 12%,var(--page))}
 body.demo nav{border-top:2px solid var(--s2)}
 
+/* The question about an empty log is there instead of the app, so there is
+   nowhere to go from it: no tabs, no settings, and no timer over the text. A
+   rest that is running goes on behind it. */
+body.asking nav,body.asking .chip,body.asking .tmr,body.asking .gear,body.asking .rest{display:none}
+
 /* nav */
 nav{position:fixed;left:0;right:0;bottom:0;z-index:30;background:var(--surface);border-top:1px solid var(--line);padding:6px 0 max(6px,env(safe-area-inset-bottom));display:flex}
 nav button{flex:1;min-width:0;background:none;border:0;padding:6px 1px 4px;cursor:pointer;display:flex;flex-direction:column;align-items:center;gap:3px;color:var(--muted);font:inherit;font-size:10px;font-weight:650}
@@ -282,6 +287,10 @@ nav svg{width:21px;height:21px;stroke:currentColor;fill:none;stroke-width:1.9;st
    the stylesheet never defined. */
 .mini button.good{color:var(--goodtx);border-color:var(--good)}
 .mini button.crit{color:var(--crit);border-color:var(--crit)}
+/* The ones about the copies stand alone in a warning and are tapped on a bad
+   day, so they are as big as a finger. */
+#backup-line .mini,#backup-facts .mini{gap:10px}
+#backup-line .mini button,#backup-facts .mini button{min-height:44px;padding:0 14px}
 /* A save that is really a replace. Not danger — replacing today's weigh-in with
    a corrected one is normal — but not the same colour as adding something new. */
 .big.warn{background:var(--s2);color:#fff}
@@ -416,6 +425,7 @@ input,select,textarea{width:100%;padding:10px;font-size:16px;font-family:inherit
 .seg{display:flex;background:var(--sunk);border-radius:10px;padding:3px;gap:3px}
 .seg button{flex:1;padding:9px;border:0;border-radius:8px;background:none;font:inherit;font-size:13.5px;font-weight:650;color:var(--ink2);cursor:pointer}
 .seg button.on{background:var(--s1);color:#fff}
+.seg.tall button{min-height:44px}
 .gal{display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px}
 .ph{aspect-ratio:3/4;border-radius:10px;background:linear-gradient(150deg,var(--grid),var(--axis));
   background-size:cover;background-position:center;display:flex;align-items:flex-end;padding:6px;
@@ -599,7 +609,7 @@ table.phases tr.borrowed td:first-child{color:var(--warn)}
 .logged{background:color-mix(in srgb, var(--s1) 14%, transparent);
   border:1px solid color-mix(in srgb, var(--s1) 42%, transparent);
   border-radius:11px;padding:9px 11px;margin:0 0 12px}
-.logged b{display:block;font-size:12.5px;font-weight:750;color:var(--s1)}
+.logged>b{display:block;font-size:12.5px;font-weight:750;color:var(--s1)}
 .logged span{display:block;font-size:11.5px;color:var(--ink2);margin-top:2px;line-height:1.45}
 
 /* The swap list: a name, and underneath it what the exercise actually trains,

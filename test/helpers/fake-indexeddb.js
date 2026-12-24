@@ -128,6 +128,16 @@ class FakeObjectStore {
 
   put(value) {
     return this.transaction.enqueue(() => {
+      const { phone, name } = this.transaction.db;
+      // In the words of a Chrome with no room left on the phone.
+      if (phone?.full) throw Object.assign(new Error('The current transaction exceeded its quota limitations.'), { name: 'QuotaExceededError' });
+      if (phone?.noSpace) {
+        phone.disconnect(name);
+        // Seen both: the reason, and only that it is over.
+        throw phone.noSpace === 'no reason'
+          ? Object.assign(new Error('The transaction was aborted, so the request cannot be fulfilled.'), { name: 'AbortError' })
+          : Object.assign(new Error('Connection is closing because of: IO error: 000003.log: FILE_ERROR_NO_SPACE (WritableFileAppend)'), { name: 'UnknownError' });
+      }
       const stored = clone(value);
       let key = this.data.keyPath ? stored?.[this.data.keyPath] : undefined;
 
@@ -293,8 +303,10 @@ class FakeTransaction {
         req.succeed(result);
       } catch (error) {
         this.pending -= 1;
-        this.error = error;
         req.fail(error);
+        // The transaction hears of it before it has an error of its own.
+        if (this.onerror) this.onerror({ target: req });
+        this.error = error;
         this.abort();
       }
       this.scheduleCommit();
@@ -331,6 +343,7 @@ class FakeDatabase {
     this.version = data.version;
     this.closed = false;
     this.onversionchange = null;
+    this.onclose = null;
     this.objectStoreNames = {
       contains: (name) => this.data.stores.has(name),
       get length() {
@@ -351,7 +364,11 @@ class FakeDatabase {
   }
 
   transaction(storeNames, mode = 'readonly') {
-    if (this.closed) throw new Error('the database is closed');
+    if (this.closed) {
+      const error = new Error('The database connection is closing.');
+      error.name = 'InvalidStateError';
+      throw error;
+    }
     const tx = new FakeTransaction(this, storeNames, mode);
     // Nothing may have been requested — commit anyway, like the real thing.
     tx.scheduleCommit();
@@ -366,21 +383,69 @@ class FakeDatabase {
 export class FakeIndexedDB {
   constructor() {
     this.databases = new Map();
+    this.connections = [];
+    this.deleting = new Set();
+    /** No room left: everything can be read, and nothing can be added. */
+    this.full = false;
+    /**
+     * Not one byte free, seen on a real disk: the first save fails, Chrome closes
+     * the database with it, and does not open it again before there is room.
+     */
+    this.noSpace = false;
   }
 
-  open(name, version = 1) {
+  /** Every page that has it open finds its connection closed, and is told a moment later. */
+  disconnect(name, { quietly = false } = {}) {
+    const open = this.connections.filter((db) => db.name === name && !db.closed);
+    for (const db of open) {
+      db.closed = true;
+      if (!quietly) setTimeout(() => db.onclose?.({ target: db }), 0);
+    }
+    return open.length;
+  }
+
+  /**
+   * What Chrome's clean-up does, seen in a real one: the database is gone, every
+   * page that had it open finds its connection closed and is told with a `close`
+   * event, and the next `open` makes a new and empty one.
+   *
+   * `quietly` leaves the event out, for the moment before it arrives.
+   */
+  evict(name, { quietly = false } = {}) {
+    this.databases.delete(name);
+    // The event is the first thing that happens. The deletion takes longer, and
+    // a page that opens the database at once is turned away.
+    if (this.disconnect(name, { quietly })) {
+      this.deleting.add(name);
+      setTimeout(() => this.deleting.delete(name), 50);
+    }
+  }
+
+  open(name, wanted) {
     const req = new FakeRequest(null);
+    if (this.deleting.has(name)) {
+      setTimeout(() => req.fail(Object.assign(new Error('The connection was closed.'), { name: 'AbortError' })), 0);
+      return req;
+    }
+
+    if (this.noSpace) {
+      setTimeout(() => req.fail(Object.assign(new Error('Encountered full disk while opening backing store for indexedDB.open.'), { name: 'QuotaExceededError' })), 0);
+      return req;
+    }
 
     if (!this.databases.has(name)) this.databases.set(name, new DatabaseData(name));
     const data = this.databases.get(name);
     const oldVersion = data.version;
+    // Without a version the real one opens whatever is there.
+    const version = wanted ?? (oldVersion || 1);
 
     setTimeout(() => {
       if (version < oldVersion) {
         return req.fail(new Error(`cannot open ${name} at version ${version}`));
       }
 
-      const db = new FakeDatabase(data);
+      const db = Object.assign(new FakeDatabase(data), { phone: this });
+      this.connections.push(db);
 
       if (version > oldVersion) {
         const tx = new FakeTransaction(db, [...data.stores.keys()], 'versionchange');
@@ -403,6 +468,13 @@ export class FakeIndexedDB {
           req.succeed(db);
         };
 
+        // With no room for it there is no database afterwards, and `open` is refused.
+        tx.onabort = () => {
+          if (!oldVersion) this.databases.delete(name);
+          db.closed = true;
+          req.fail(Object.assign(new Error('Version change transaction was aborted in upgradeneeded event handler.'), { name: 'AbortError' }));
+        };
+
         // The database is available on the request during the upgrade, as in
         // the real thing — that is how upgrade handlers reach createObjectStore.
         req.result = db;
@@ -421,6 +493,8 @@ export class FakeIndexedDB {
   deleteDatabase(name) {
     const req = new FakeRequest(null);
     setTimeout(() => {
+      // Every page that has it open is asked to let go of it first.
+      for (const db of this.connections) if (db.name === name && !db.closed) db.onversionchange?.({ target: db });
       this.databases.delete(name);
       req.succeed(undefined);
     }, 0);

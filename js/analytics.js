@@ -401,6 +401,25 @@ export function bodyweightSeries(daily) {
 /** A weigh-in further than this from a set's date says nothing about it. */
 export const BODYWEIGHT_NEAREST_DAYS = 7;
 
+/*
+ * The averages for one list of weigh-ins, worked out once.
+ *
+ * Every row of the Train screen and every pull-up in the history asks for the
+ * bodyweight of a day, and each answer compared every weigh-in with every other
+ * one. Saving a set got slower with each morning on the scale. The list is a new
+ * one after every read from the database, so an old answer goes with it.
+ */
+const averagesOf = new WeakMap();
+
+function averagedWeighIns(daily) {
+  if (!daily) return [];
+  const known = averagesOf.get(daily);
+  if (known?.length === daily.length) return known.averaged;
+  const averaged = rollingMean(bodyweightSeries(daily).points, 7);
+  averagesOf.set(daily, { length: daily.length, averaged });
+  return averaged;
+}
+
 /**
  * His bodyweight on a given day: the 7-day average at the weigh-in nearest it.
  *
@@ -413,7 +432,7 @@ export const BODYWEIGHT_NEAREST_DAYS = 7;
  */
 export function bodyweightOn(daily, dateISO, fallback = null) {
   if (!dateISO) return fallback;
-  const averaged = rollingMean(bodyweightSeries(daily).points, 7);
+  const averaged = averagedWeighIns(daily);
   let best = null;
   let bestGap = Infinity;
   for (const point of averaged) {

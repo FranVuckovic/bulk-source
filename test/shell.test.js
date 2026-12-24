@@ -19,6 +19,7 @@ import { actions as historyActions } from '../js/ui/history.js';
 import { actions as planActions, inputs as planInputs } from '../js/ui/plan.js';
 import { actions as settingsActions, files as settingsFiles } from '../js/ui/settings.js';
 import { actions as calculatorActions, inputs as calculatorInputs } from '../js/ui/calculator.js';
+import { actions as backupsActions } from '../js/ui/backups.js';
 
 const root = new URL('..', import.meta.url).pathname;
 const read = (path) => readFileSync(join(root, path), 'utf8');
@@ -120,9 +121,16 @@ test('every literal UI control is wired to a real handler', () => {
     ...Object.keys(planActions),
     ...Object.keys(settingsActions),
     ...Object.keys(calculatorActions),
+    ...Object.keys(backupsActions),
   ]);
   for (const action of literalBindings('data-act')) {
     assert.ok(clickHandlers.has(action), `data-act="${action}" has no click handler`);
+  }
+
+  // The same two halves as for the inputs below: exported, and in the list that
+  // app.js looks through. "Put it back" in a module nobody asks does nothing.
+  for (const name of ['train', 'body', 'progress', 'history', 'plan', 'settings', 'calculator', 'backups']) {
+    assert.ok(app.includes(`${name}.actions[act]`), `${name}.js exports actions that app.js never reaches`);
   }
 
   const changeHandlers = objectMethodNames(app, 'const changeHandlers = {', '/** Hand a file');

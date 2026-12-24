@@ -352,26 +352,39 @@ export function request(req) {
   });
 }
 
+/**
+ * `onClosed` is called when the connection ends without the app asking for it.
+ * Chrome's clean-up does that when it deletes the database under an open page,
+ * and from then on every read and write is refused.
+ */
 export function openDatabase({
   indexedDB = globalThis.indexedDB,
   name = DB_NAME,
   version = DB_VERSION,
+  onClosed = null,
 } = {}) {
   if (!indexedDB) return Promise.reject(new Error('IndexedDB is not available'));
 
   return new Promise((resolve, reject) => {
     const req = indexedDB.open(name, version);
+    let upgrade = null;
 
     req.onupgradeneeded = (event) => {
+      upgrade = req.transaction;
       runMigrations(req.result, req.transaction, event.oldVersion || 0, version);
     };
     req.onsuccess = () => {
       const db = req.result;
       // Another tab opening a newer version must not be blocked by this one.
-      db.onversionchange = () => db.close();
+      db.onversionchange = () => {
+        db.close();
+        onClosed?.();
+      };
+      db.onclose = () => onClosed?.();
       resolve(db);
     };
-    req.onerror = () => reject(req.error || new Error('Could not open the database'));
+    // For a new database without room for it the request says only "aborted".
+    req.onerror = () => reject(upgrade?.error || req.error || new Error('Could not open the database'));
     req.onblocked = () => reject(new Error('The database is blocked by another open tab'));
   });
 }
@@ -409,6 +422,32 @@ export function allowWrites() {
 
 export const writesAreBlocked = () => writesBlocked;
 
+/*
+ * Who wants to know that something was saved.
+ *
+ * The second copy of the log follows the database through this. It hangs on the
+ * one door every write goes through, so a write path added later cannot forget
+ * it. A listener is told after the commit and nobody waits for it: whatever it
+ * does or fails at, the set is saved.
+ */
+const commitListeners = new Set();
+
+/** Call `listener({ db, stores })` after every committed write. Returns how to stop. */
+export function onCommit(listener) {
+  commitListeners.add(listener);
+  return () => commitListeners.delete(listener);
+}
+
+function tellCommitted(db, storeNames) {
+  for (const listener of commitListeners) {
+    try {
+      listener({ db, stores: [].concat(storeNames) });
+    } catch (error) {
+      console.error(error);
+    }
+  }
+}
+
 /**
  * Runs `body` inside one transaction and resolves when the transaction
  * completes — not when the last request succeeds. Anything that writes must
@@ -423,8 +462,14 @@ export function withTransaction(db, storeNames, mode, body) {
     let result;
     let failed;
 
-    tx.oncomplete = () => (failed ? reject(failed) : resolve(result));
-    tx.onerror = () => reject(tx.error || new Error('Transaction failed'));
+    tx.oncomplete = () => {
+      if (failed) return reject(failed);
+      resolve(result);
+      if (mode === 'readwrite') tellCommitted(db, storeNames);
+    };
+    // The transaction itself does not know yet what is wrong. The request that
+    // failed does, and on a full phone that is what he has to be told.
+    tx.onerror = (event) => reject(failed || tx.error || event?.target?.error || new Error('Transaction failed'));
     tx.onabort = () => reject(failed || tx.error || new Error('Transaction aborted'));
 
     try {
@@ -560,12 +605,21 @@ export function writeSetting(db, key, value) {
  * Ask the browser to keep this data. Android grants it to installed PWAs; the
  * answer is reported in Settings either way, because a "no" is exactly the
  * thing the owner needs to know before three months of training goes in.
+ *
+ * Asked at every start, because the answer changes: Chrome says yes to an
+ * installed app and to a bookmarked address. `persisted()` first would save
+ * nothing. A question that already has a yes shows nothing and changes nothing.
+ *
+ * It never rejects. It runs at the end of a start that has already worked, and
+ * a refusal is an answer.
  */
 export async function requestPersistentStorage(navigatorRef = globalThis.navigator) {
   if (!navigatorRef?.storage?.persist) return { supported: false, persisted: false };
-  const already = navigatorRef.storage.persisted ? await navigatorRef.storage.persisted() : false;
-  const persisted = already || (await navigatorRef.storage.persist());
-  return { supported: true, persisted };
+  try {
+    return { supported: true, persisted: !!(await navigatorRef.storage.persist()) };
+  } catch {
+    return { supported: true, persisted: false };
+  }
 }
 
 export async function storageEstimate(navigatorRef = globalThis.navigator) {
@@ -587,8 +641,7 @@ export async function checkIntegrity(db) {
   }
   if (problems.length) return { ok: false, problems, counts: {}, formatVersion: null };
 
-  const counts = {};
-  for (const name of ALL_STORES) counts[name] = await count(db, name);
+  const counts = await countAll(db);
 
   const logs = await getAll(db, 'sessionLogs');
   const sets = await getAll(db, 'sets');
@@ -627,16 +680,30 @@ export function deleteSessionCascade(db, sessionLogId) {
  * deletion. The zip export in export.js is the real thing; this exists so that
  * "export first" is a genuine offer rather than a promise, and so a restore is
  * possible from a file the owner already has.
+ *
+ * Read in one transaction, so it is the log as it was at one moment. Read store
+ * by store, a workout started in between had its first set in the snapshot and
+ * was not there itself, and a restore refuses a file like that. Since the
+ * second copy is made while he is training, that moment is no longer rare.
  */
 export async function snapshot(db) {
-  const data = {};
-  for (const store of ALL_STORES) data[store] = await getAll(db, store);
+  const rows = await withTransaction(db, [...ALL_STORES], 'readonly', (stores) =>
+    Promise.all(stores.map((store) => request(store.getAll())))
+  );
   return {
     format: FORMAT_VERSION,
     takenAtISO: new Date().toISOString(),
     kind: 'json-snapshot',
-    data,
+    data: Object.fromEntries(ALL_STORES.map((store, i) => [store, rows[i]])),
   };
+}
+
+/** How many rows each store holds, read in one transaction. */
+export async function countAll(db) {
+  const counts = await withTransaction(db, [...ALL_STORES], 'readonly', (stores) =>
+    Promise.all(stores.map((store) => request(store.count())))
+  );
+  return Object.fromEntries(ALL_STORES.map((store, i) => [store, counts[i]]));
 }
 
 /* ═══════════════════════════════════════════════════════════════════════
@@ -822,6 +889,17 @@ export function patchSessionLog(db, sessionLogId, patch) {
 }
 
 /**
+ * What an audit entry says about the record it is about, besides its number.
+ *
+ * Numbers are used again. After a backup is restored, the next workout gets the
+ * number of one that only an older copy still has. He threw that new one away,
+ * and "number 11 was deleted" then sent the old one, which he never deleted, to
+ * the bin when the copy was added. A set gets a new name each time it is logged
+ * again, so for a set the number is all there is.
+ */
+export const nameOfRecord = (row) => row.operationId ?? row.savedAtISO ?? null;
+
+/**
  * Soft delete: the row stays, marked, until it is purged.
  *
  * Deleting is the only irreversible thing the app does, and a mis-tap in a
@@ -843,7 +921,7 @@ export function softDeleteSession(db, sessionLogId, { reason = null } = {}) {
       logs.put({ ...log, deletedAtISO: atISO, statusBeforeDelete: log.status ?? null, status: 'deleted' })
     );
     await request(
-      audit.put({ atISO, entity: 'sessionLog', entityId: sessionLogId, action: 'delete', reason, restorable: true })
+      audit.put({ atISO, entity: 'sessionLog', entityId: sessionLogId, of: nameOfRecord(log), action: 'delete', reason, restorable: true })
     );
 
     return { deletedSets: attached.length };
@@ -913,7 +991,7 @@ export function restoreSession(db, sessionLogId, { today = null } = {}) {
     await request(logs.put(restored));
     await request(
       audit.put({
-        atISO, entity: 'sessionLog', entityId: sessionLogId, action: 'restore',
+        atISO, entity: 'sessionLog', entityId: sessionLogId, of: nameOfRecord(log), action: 'restore',
         ...(log.endedAt ? {} : { reopened, closedAt: reopened ? null : restored.endedAt }),
       })
     );
@@ -975,7 +1053,8 @@ export async function softDeleteRow(db, storeName, id, { reason = null } = {}) {
     if (!row) throw new Error('that entry no longer exists');
     const atISO = new Date().toISOString();
     await request(store.put({ ...row, deletedAtISO: atISO }));
-    await request(audit.put({ atISO, entity: storeName, entityId: id, action: 'delete', reason, restorable: true }));
+    const of = storeName === 'sets' ? null : nameOfRecord(row);
+    await request(audit.put({ atISO, entity: storeName, entityId: id, of, action: 'delete', reason, restorable: true }));
     return { row };
   });
 }
@@ -987,7 +1066,10 @@ export async function restoreRow(db, storeName, id) {
     if (!row) throw new Error('that entry no longer exists');
     await request(store.put({ ...row, deletedAtISO: null }));
     await request(
-      audit.put({ atISO: new Date().toISOString(), entity: storeName, entityId: id, action: 'restore' })
+      audit.put({
+        atISO: new Date().toISOString(), entity: storeName, entityId: id,
+        of: storeName === 'sets' ? null : nameOfRecord(row), action: 'restore',
+      })
     );
     return { row };
   });

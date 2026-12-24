@@ -21,6 +21,8 @@ import {
   questionSheet,
   questionFmt,
 } from './components.js';
+import { panel, addSheet, health, lookFirst } from './backups.js';
+import { count, isFullBackup } from '../backup.js';
 import { workingMaxInfo } from './train.js';
 import { localDate } from '../dates.js';
 import { checkWorkingMax } from '../plausibility.js';
@@ -32,25 +34,9 @@ export function view(ctx) {
   const { state } = ctx;
   const unit = state.settings.unit;
 
-  const storage = state.storage.persisted
-    ? flag('ok', '✓', "<b>Persistent storage granted.</b> The browser will not evict this app's data to reclaim space.")
-    : flag(
-        'warn',
-        '!',
-        `<b>Persistent storage not granted.</b> ${
-          state.storage.supported
-            ? 'Install the app to your home screen and it is usually granted automatically. Until then, export regularly.'
-            : 'This browser does not support it. Export regularly.'
-        }`
-      );
-
   const integrity = state.integrity?.ok
     ? flag('ok', '✓', '<b>Database readable and consistent.</b> Checked at launch, every launch.')
     : flag('bad', '!', `<b>Data integrity problem.</b> ${escape((state.integrity?.problems || []).join('; '))}`);
-
-  const backup = state.settings.lastBackupISO
-    ? flag('ok', '✓', `<b>Last backup ${escape(state.settings.lastBackupISO)}.</b>`)
-    : flag('warn', '!', '<b>No backup taken yet.</b> Export lands in the next stage; until then the data lives in one browser on one device.');
 
   return `
   <button class="back" data-act="tab" data-tab="train">‹ Back</button>
@@ -109,30 +95,32 @@ export function view(ctx) {
       <p class="hint">Pull-ups, chin-ups and dips lift your bodyweight plus whatever is on the belt, so bodyweight is part of every percentage, RPE and e1RM on those lifts. The app uses the 7-day average of your weigh-ins nearest the day, so one heavy morning does not move a prescription. This number is used only when there is no weigh-in within a week.</p></div>
   </div></div></details>
 
-  <details class="card settings-group"><summary><span>Data &amp; backups<small>${state.integrity?.ok ? 'Healthy' : 'Needs attention'} · ${state.logs.length} sessions · ${state.sets.length} sets</small></span></summary><div class="c">
-    ${storage}
+  <details class="card settings-group"><summary><span>Data &amp; backups<small><span id="backup-health">${health(state)}</span> · ${count(state.logs.length, 'session', 'sessions')} · ${count(state.sets.length, 'set', 'sets')}</small></span></summary><div class="c">
+    ${panel(state)}
+    <h3>Export and import</h3>
     ${integrity}
-    ${backup}
-    <p class="hint">${state.logs.length} sessions · ${state.sets.length} sets · ${state.daily.length} daily entries · ${
-      state.measurements.length
-    } measurements · ${state.media.length} media · ${bytes(state.storage.usage)} used${
+    <p class="hint">${count(state.logs.length, 'session', 'sessions')} · ${count(state.sets.length, 'set', 'sets')} · ${count(
+      state.daily.length,
+      'daily entry',
+      'daily entries'
+    )} · ${count(state.measurements.length, 'measurement', 'measurements')} · ${state.media.length} media · ${bytes(state.storage.usage)} used${
       state.storage.quota ? ` of ${bytes(state.storage.quota)} available` : ''
     }</p>
-    <button class="big mt" data-act="open-export">Export a zip</button>
-    <button class="big ghost mt" data-act="pick-import">Import from a zip</button>
+    <button class="big ghost mt" data-act="open-export">Export a zip</button>
+    <button class="big ghost mt" data-act="pick-import">Bring in a backup</button>
     <button class="big ghost mt" data-act="pick-verify">Verify a backup restores</button>
     <button class="big ghost mt" data-act="history-backup">Download a plain JSON backup</button>
-    <input type="file" id="import-file" accept=".zip,application/zip,.json,application/json" hidden data-act-file="import">
-    <input type="file" id="verify-file" accept=".zip,application/zip,.json,application/json" hidden data-act-file="verify">
     <p class="hint">The zip holds CSVs you can open in anything, a lossless <b>data.json</b> for restoring, your plan,
     and your photos as real files. It is also how data moves between your phone and your laptop.</p>
+    <p class="hint"><b>Bringing in a backup adds it</b> to your log. What you logged since stays, and you read what will
+    happen before anything is changed.</p>
     <p class="hint">Verify reads a backup and checks it against what is stored, without touching your data — so you
     find out a backup is broken <b>before</b> you need it, not after.</p>
   </div></details>
 
   <details class="card settings-group"><summary><span>Privacy &amp; storage<small>Device-only data and permissions</small></span></summary><div class="c">
     ${flag('ok', '✓', '<b>No network access.</b> The app makes zero requests. It cannot phone home because there is nothing to phone.')}
-    ${flag('ok', '✓', '<b>No account, no login, no analytics.</b> Your data never leaves the device unless you export it yourself.')}
+    ${flag('ok', '✓', '<b>No account, no login, no analytics.</b> Your data never leaves the device unless you export or send it yourself.')}
     ${flag(
       'ok',
       '✓',
@@ -157,7 +145,7 @@ export function view(ctx) {
         : 'Nothing is waiting in the recovery list. Deleted entries land there first and can be put back until this is used.'
     }</p>
     <button class="big danger mt" data-act="erase">Erase all data</button>
-    <p class="hint">Requires typing ERASE. Everything logged goes: sessions, sets, weigh-ins, measurements, photos and maxes, and your settings, including where you are in each plan. The app starts again as a fresh install; the plan files are untouched.</p>
+    <p class="hint">Requires typing ERASE. Everything logged goes: sessions, sets, weigh-ins, measurements, photos and maxes, and your settings, including where you are in each plan. The second copy in Chrome goes too. The app starts again as a fresh install; the plan files are untouched.</p>
   </div></details>
 
   <details class="card settings-group"><summary><span>About this build<small>${escape(
@@ -301,13 +289,31 @@ function maxesCard(state) {
  */
 export function exportRangeDefaults(state) {
   const today = state.todayISO || localDate();
-  const dates = [state.logs, state.daily, state.measurements, state.niggles, state.media]
+  // What is in the bin counts too. A complete export has it, and with the oldest
+  // entry in the bin an untouched export was called a part of his log.
+  const binned = (state.deleted || []).map((entry) => entry.row);
+  const dates = [state.logs, state.daily, state.measurements, state.niggles, state.media, binned]
     .flatMap((rows) => rows || [])
     .map((row) => String(row.localDate || row.dateISO || '').slice(0, 10))
     .filter((day) => /^\d{4}-\d{2}-\d{2}$/.test(day))
     .sort();
   return { from: dates[0] && dates[0] < today ? dates[0] : today, to: today };
 }
+
+/** What he calls the things the app stores. */
+const STORE_WORDS = {
+  sessionLogs: 'Workouts',
+  sets: 'Sets',
+  daily: 'Weigh-ins',
+  measurements: 'Measurements',
+  media: 'Photos and videos',
+  niggles: 'Niggles',
+  maxes: 'Working maxes',
+  maxHistory: 'Earlier maxes',
+  cycles: 'Rotations',
+  auditLog: 'Corrections',
+  settings: 'Settings',
+};
 
 /**
  * What the restore will do, in the words of THE IMPORT POLICY in export.js.
@@ -316,9 +322,8 @@ export function exportRangeDefaults(state) {
 export function importPolicyText(report) {
   if (report.complete) {
     return `<div class="flag f-warn" style="margin-top:12px"><i>!</i><span>This is a <b>complete backup</b>, so
-      restoring it <b>replaces everything</b>: sessions, sets, body entries, maxes, rotations, settings and any open
-      session become exactly what the backup holds, and anything logged after it was taken is lost (the safety copy
-      keeps it). Custom exercises you added since are kept.</span></div>`;
+      restoring it <b>replaces everything</b>, settings too. What you logged after it was made is gone from the app.
+      Custom exercises you added since are kept.</span></div>`;
   }
   return `<div class="flag f-ok" style="margin-top:12px"><i>✓</i><span>This is a <b>partial backup</b> (${escape(
     report.partialBecause.join('; ')
@@ -327,6 +332,14 @@ export function importPolicyText(report) {
     are now (taken from the backup only where this phone has none); its other settings are restored. Custom exercises
     from both are kept.</span></div>`;
 }
+
+/** After "Replace everything": what is in the log now. */
+const replacedSheet = (restored, modes = {}) => `<div class="ttl">Restored</div>
+  <p style="text-align:center;font-size:13px;margin:14px 0">${Object.entries(restored)
+    .filter(([, count]) => count)
+    .map(([store, count]) => `${escape(STORE_WORDS[store] || store)}: ${count}${modes[store] === 'merge' ? ' merged' : ''}`)
+    .join(' · ')}</p>
+  <button class="big mt" data-act="sheet-close">Done</button>`;
 
 /** File pickers, handled on change rather than click. */
 export const files = {
@@ -338,47 +351,20 @@ export const files = {
     const report = await ctx.stageImport(file);
 
     if (!report.ok) {
+      // What to do comes first. What exactly is wrong inside is for whoever
+      // looks into the file, so it is small and last.
       openSheet(`<div class="ttl">That backup cannot be restored</div>
-        <p style="text-align:center;margin:14px 0 8px;font-size:14px;color:var(--ink)">${escape(file.name)}</p>
-        <p style="font-size:13px">Nothing has been changed. The archive has these problems:</p>
-        <ul style="font-size:13px;color:var(--ink2);line-height:1.6">${report.problems
-          .slice(0, 8)
-          .map((problem) => `<li>${escape(problem)}</li>`)
-          .join('')}</ul>
+        <p style="text-align:center;margin:14px 0 8px;font-size:13px;overflow-wrap:anywhere">${escape(file.name)}</p>
+        <p style="text-align:center;margin:0 0 4px;font-size:14px;color:var(--ink)">${escape(
+          report.message ?? 'Something in that file is wrong, so Bulk does not use it.'
+        )}</p>
+        <p style="text-align:center;font-size:13px">Nothing has been changed. Choose another backup.</p>
+        ${report.problems.length ? `<p class="hint">${report.problems.slice(0, 5).map(escape).join(' ')}</p>` : ''}
         <button class="big mt" data-act="sheet-close">Close</button>`);
       return;
     }
 
-    // A merged store keeps what it has and takes the backup's rows over the
-    // same entries, so its final count is not known from counts alone — it is
-    // said in words rather than guessed at.
-    const rows = report.preview
-      .map(
-        (row) => `<tr><td>${escape(row.store)}</td><td>${row.existing}</td><td>${
-          row.incoming == null
-            ? '<span style="color:var(--muted)">untouched</span>'
-            : row.mode === 'merge'
-              ? `${row.existing} kept + ${row.incoming} from backup`
-              : row.incoming
-        }</td></tr>`
-      )
-      .join('');
-
-    openSheet(`<div class="ttl">Restore this backup?</div>
-      <p style="text-align:center;font-size:13px;margin:10px 0 4px">${escape(file.name)}${
-        report.takenAtISO ? ` · taken ${escape(report.takenAtISO.slice(0, 10))}` : ''
-      }</p>
-      <table style="margin-top:10px"><thead><tr><th>Store</th><th>Now</th><th>After</th></tr></thead>
-        <tbody>${rows}</tbody></table>
-      ${importPolicyText(report)}
-      ${
-        report.warnings.length
-          ? `<p class="hint">${report.warnings.map(escape).join(' ')}</p>`
-          : ''
-      }
-      <p class="hint">A safety export of your current data downloads first, automatically.</p>
-      <button class="big danger mt" data-act="confirm-import">${report.complete ? 'Replace my data' : 'Merge into my data'}</button>
-      <button class="big ghost mt" data-act="sheet-close">Cancel</button>`);
+    openSheet(addSheet(ctx.state));
   },
 
   async verify(ctx, file) {
@@ -548,14 +534,51 @@ export const actions = {
       <button class="big mt" data-act="sheet-close">Close</button>`);
   },
 
+  /**
+   * The second choice. The log as it is now goes, so it says so store by store
+   * and asks once more.
+   */
+  'replace-everything'(ctx) {
+    const { report, name } = ctx.state.pendingImport || {};
+    if (!report?.complete) return;
+    const rows = report.preview
+      // Only what says something to him. All eleven rows pushed both buttons off
+      // the bottom of a small phone, and nothing showed that the sheet scrolls.
+      .filter((row) => (row.existing || row.incoming) && row.store !== 'settings')
+      .map(
+        (row) =>
+          `<tr><td>${escape(STORE_WORDS[row.store] || row.store)}</td><td>${row.existing}</td><td>${row.incoming ?? row.existing}</td></tr>`
+      )
+      .join('');
+    openSheet(`<div class="ttl">Replace everything?</div>
+      <p style="text-align:center;font-size:13px;margin:10px 0 4px;overflow-wrap:anywhere">${escape(name)}</p>
+      <table style="margin-top:10px"><thead><tr><th></th><th>Now</th><th>After</th></tr></thead>
+        <tbody>${rows}</tbody></table>
+      ${importPolicyText(report)}
+      <p class="hint">Your log as it is now is saved to your downloads first.</p>
+      <button class="big danger mt" data-act="confirm-import">Replace my data</button>
+      <button class="big ghost mt" data-act="sheet-close">Cancel</button>`);
+  },
+
   async 'confirm-import'(ctx) {
-    const { restored, modes = {} } = await ctx.applyStagedImport();
-    openSheet(`<div class="ttl">Restored</div>
-      <p style="text-align:center;font-size:13px;margin:14px 0">${Object.entries(restored)
-        .filter(([, count]) => count)
-        .map(([store, count]) => `${count} ${escape(store)}${modes[store] === 'merge' ? ' merged' : ''}`)
-        .join(' · ')}</p>
-      <button class="big mt" data-act="sheet-close">Done</button>`);
+    const { file, restored, modes } = await ctx.applyStagedImport();
+    openSheet(
+      file
+        ? lookFirst({
+            made: 'Bulk made a file with your log as it is now:',
+            name: file,
+            only: 'Replace your log only when you see the file there. There is no other copy.',
+            act: 'confirm-import-now',
+            yes: 'It is there, replace my data',
+            no: 'Keep my log',
+          })
+        : replacedSheet(restored, modes)
+    );
+  },
+
+  async 'confirm-import-now'(ctx) {
+    const { restored, modes } = await ctx.applyStagedImport({ sawTheFile: true });
+    openSheet(replacedSheet(restored, modes));
   },
 
   'open-export'(ctx) {
@@ -598,7 +621,8 @@ export const actions = {
 
     const meta = await ctx.exportZip({ from: value('ex-from'), to: value('ex-to'), include });
     openSheet(`<div class="ttl">Exported</div>
-      <p style="text-align:center;margin:14px 0 4px;font-size:14px;color:var(--ink)">Your zip is in your downloads.</p>
+      <p style="text-align:center;margin:14px 0 4px;font-size:14px;color:var(--ink)">Your zip was made. It should be in your downloads.</p>
+      ${isFullBackup(meta) ? '' : '<p style="text-align:center;font-size:13px">It is a part of your log, not a complete backup.</p>'}
       <p style="text-align:center;font-size:13px">${meta.counts.sessionLogs ?? 0} sessions · ${meta.counts.sets ?? 0} sets ·
       ${meta.counts.daily ?? 0} daily · ${meta.counts.measurements ?? 0} measurements · ${meta.counts.media ?? 0} media</p>
       <button class="big mt" data-act="sheet-close">Done</button>`);
@@ -631,7 +655,10 @@ export const actions = {
         ctx.state.logs.length
       } sessions</b>, <b>${ctx.state.sets.length} sets</b> and every weigh-in, measurement, niggle and photo, and resets your settings and both plans to rotation 1.</p>
       <p style="text-align:center;font-size:13px">It cannot be undone, and unlike deleting an entry it does not go to
-      the bin — it is gone. Take the backup first; it is one tap and it costs nothing.</p>
+      the bin — it is gone, and so is ${
+        ctx.state.copies?.kept?.ok ? 'every copy that Bulk keeps' : 'the second copy that Bulk keeps'
+      } on this phone. Files you saved or sent stay where they are. Take the backup first; it is one tap and it costs
+      nothing.</p>
       <button class="big mt" data-act="history-backup">Export a backup first</button>
       <p style="text-align:center;font-size:13px;margin-top:14px">Then type <b>ERASE</b> to confirm.</p>
       <input id="erase-confirm" type="text" placeholder="ERASE" style="text-align:center;text-transform:uppercase" autocomplete="off">

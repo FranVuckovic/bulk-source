@@ -719,9 +719,9 @@ export const deviceIsolationNote = () => `
   ${flag(
     'ok',
     '✓',
-    `<b>This device has its own database, and it is the only copy.</b> Storage belongs to this browser on this
-     device. Nothing syncs, because there is no server to sync through — so the app on your phone and the app in a
-     desktop browser can never collide or overwrite one another.`
+    `<b>This device has its own log.</b> It belongs to this browser on this device. Nothing syncs, because there is no
+     server to sync through — so the app on your phone and the app in a desktop browser can never collide or overwrite
+     one another. It also means that nobody else has a copy: only the files you save and send do.`
   )}
   ${flag(
     'warn',
@@ -734,8 +734,8 @@ export const deviceIsolationNote = () => `
   ${flag(
     'info',
     'i',
-    `<b>The zip is the bridge.</b> Export from one, import into the other. That is the only way data moves between
-     devices, and it replaces rather than merges — so move in one direction, deliberately.`
+    `<b>A backup file is the bridge.</b> Save it on one, bring it in on the other. That is the only way data moves
+     between devices. It is added to what is there, and a workout that is in both is not doubled.`
   )}`;
 
 export const card = (inner, cls = '') => `<div class="card ${cls}">${inner}</div>`;

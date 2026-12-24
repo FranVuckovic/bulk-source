@@ -3,7 +3,7 @@
 A single-user PWA training app for one lifter, running a 33-rotation
 bench-focused bulk. Vanilla JavaScript, ES modules, **zero runtime
 dependencies**, no build step, no framework. Data lives in IndexedDB on the
-device and is never sent anywhere.
+device and is never sent anywhere, except in a file he sends himself.
 
 The owner is a working lifter, not a developer looking for a codebase tour.
 What he wants from a session is the change, working, and a short honest account
@@ -52,7 +52,7 @@ with the output. If something was skipped, say that.
 ## Commands
 
 ```bash
-npm test          # 857 tests, ~5s, node:test only
+npm test          # 1057 tests, ~35s, node:test only
 npm run serve     # dev server on :8123, no-store headers
 npm run publish -- https://github.com/FranVuckovic/bulk.git
 ```
@@ -102,8 +102,13 @@ Pure domain layer, no DOM, no storage, no `Date.now()`:
 | `js/dates.js` | Local civil dates vs UTC instants |
 | `js/db.js` | IndexedDB, migrations, atomic and idempotent writes |
 | `js/export.js` | Zip, staged validation, atomic import, verification |
+| `js/safety-copy.js` | The second copy of the log, in localStorage, which never replaces one that has more in it |
+| `js/backup.js` | The file after a workout, the copy he sends, when each is due, and what is said about them |
+| `js/merge.js` | Two logs made into one, with nothing lost from either: every import and the older copy |
 
-`js/ui/*` renders. It does not calculate.
+`js/ui/*` renders. It does not calculate. `js/ui/backups.js` is everything he
+reads and taps about the copies: the question when the log is gone, the line on
+Train, the list in Data & backups, the sheet before an import.
 
 ### Invariants worth knowing before you change anything
 
@@ -126,6 +131,28 @@ with its reason rather than silently dropped.
 
 **Deletion is recoverable everywhere.** Soft delete plus an audit entry.
 Emptying the bin in Settings is the only thing in the app that destroys data.
+
+**The database can be gone.** Chrome deletes it when the phone is low on space,
+also under an open page, and an empty one looks like a new install. So an empty
+log is a question and not a blank app (`questionForEmptyLog`), and
+`startedFreshISO` in settings is his answer to it. Every committed write reaches
+the second copy through `onCommit` in `db.js`; nothing waits for it.
+
+**An id means nothing in another database.** Two logs both count from 1, so
+bringing a file in goes through `combine()`. Writing records by their id is only
+for "Replace everything" and for an empty phone.
+
+**Only a complete file moves `lastBackupAtISO`**, and only one that this app has
+read back (`restorable`). It is made after the workout is stored: never before,
+never awaited.
+
+**A page cannot see whether a download arrived.** So nothing says that a file is
+in his downloads, and where a file is the last copy he has to say that he has
+seen it before anything is deleted (`lookFirst` in `js/ui/backups.js`).
+
+**The page is reloaded for a newer build and for nothing else.** Chrome's
+clean-up deletes the service worker with the log, and then the open page is the
+only place where the last sets are. See `registerServiceWorker`.
 
 **Writes are idempotent at the database level**, via unique indexes on
 `logicalKey` and `operationId` — not via UI locks. Session creation must go
@@ -154,6 +181,12 @@ that was written, tested, and then not called: `js/photos.js` was absent from
 the offline shell, and `startSessionAtomic` existed while `ensureActiveLog`
 went around it. `test/shell.test.js` and `test/service-worker.test.js` guard
 those shapes. Do not delete them because they look like they test strings.
+
+`test/helpers/app.js` starts the real `app.js` on a pretend phone: a page made
+of strings, a database that can be deleted under it, a localStorage, a clock.
+`test/lost-log.test.js` and `test/backup-wiring.test.js` go from the tap to what
+is stored that way. The pretend database does not undo a transaction that fails,
+so that part has to be looked at in a browser.
 
 `test/screens.test.js` renders every screen on an empty database and at both
 ends of every block, and fails if `NaN`, `undefined` or `[object Object]`

@@ -106,6 +106,16 @@
 
 <div class="sheet" id="sheet"><div class="bg" data-act="sheet-close"></div><div class="pan" id="pan"></div></div>
 
+<!--
+  The file lists are opened from several screens, and they are here, once. A
+  screen is drawn again whenever something changes. While he was looking for his
+  backup, the input he had opened was replaced, and the file he picked went
+  nowhere, without a word.
+-->
+<input type="file" id="import-file" accept=".zip,application/zip,.json,application/json,.txt,text/plain" hidden data-act-file="import">
+<input type="file" id="verify-file" accept=".zip,application/zip,.json,application/json,.txt,text/plain" hidden data-act-file="verify">
+<input type="file" id="photo-input" accept="image/*" multiple hidden data-act-file="photo">
+
 <nav>
   <button id="n-train" data-act="tab" data-tab="train"><svg viewBox="0 0 24 24"><path d="M6.5 6.5v11M17.5 6.5v11M3 9v6M21 9v6M6.5 12h11"/></svg>Train</button>
   <button id="n-body" data-act="tab" data-tab="body"><svg viewBox="0 0 24 24"><circle cx="12" cy="5" r="2.6"/><path d="M12 7.6v7M12 14.6l-3 6.4M12 14.6l3 6.4M7 10.5l5-1 5 1"/></svg>Body</button>

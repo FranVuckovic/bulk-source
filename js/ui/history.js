@@ -31,6 +31,7 @@ import {
   SET_TYPO_NOTE,
 } from './components.js';
 import { measurementTimeLabel, scaleLabel, MEASUREMENT_SITES } from './body.js';
+import { panel } from './backups.js';
 import { rowBars, barChart } from './charts.js';
 import { planIdOf, sessionForLog } from '../plans.js';
 
@@ -359,39 +360,29 @@ function entriesView(state) {
 }
 
 /**
- * Backups. The same export and import that live in Settings, put where the
- * record is — it is the record you are backing up.
+ * Backups. The same copies, export and import that live in Settings, put where
+ * the record is — it is the record you are backing up.
  */
 function backupsView(state) {
-  const last = state.settings.lastBackupISO;
   return `
   <h3 style="margin-top:0">Backups</h3>
-  ${
-    last
-      ? flag('ok', '\u2713', `<b>Last backup ${escape(last)}.</b> Taken from this device, into your downloads.`)
-      : flag(
-          'warn',
-          '!',
-          `<b>No backup taken yet.</b> Everything you have logged exists in exactly one place: this browser, on this
-           device. A backup is one tap and it is the only thing standing between a cleared browser and starting again.`
-        )
-  }
+  <div class="card">
+    ${panel(state)}
+  </div>
+  <h3>Export and import</h3>
   <div class="card">
     <p style="margin:0 0 10px">${state.logs.length} sessions \u00b7 ${state.sets.length} sets \u00b7 ${
     state.daily.length
   } daily \u00b7 ${state.measurements.length} measurements \u00b7 ${state.media.length} media.</p>
-    <button class="big" data-act="open-export">Export a zip</button>
+    <button class="big ghost" data-act="open-export">Export a zip</button>
     <button class="big ghost mt" data-act="history-backup">Download a plain JSON backup</button>
-    <button class="big ghost mt" data-act="pick-import">Import from a zip</button>
+    <button class="big ghost mt" data-act="pick-import">Bring in a backup</button>
     <button class="big ghost mt" data-act="pick-verify">Verify a backup restores</button>
-    <input type="file" id="import-file" accept=".zip,application/zip,.json,application/json" hidden data-act-file="import">
-    <input type="file" id="verify-file" accept=".zip,application/zip,.json,application/json" hidden data-act-file="verify">
     <p class="hint">The zip holds CSVs you can open in anything, a lossless <b>data.json</b> for restoring, your plan,
     and your photos as real files.</p>
-    <p class="hint"><b>Importing replaces</b> what a full backup carries: each of those stores is emptied and refilled from
-    it. A backup cut to a date range is <b>merged</b> instead, so nothing outside its range is touched, and anything you
-    left unticked when exporting is left alone. The plain JSON backup can be imported too. A safety copy of what is here
-    downloads first, automatically.</p>
+    <p class="hint"><b>Bringing in a backup adds it</b> to your log. What you logged since stays, and a workout that is in
+    both is not doubled. You read what will happen before anything is changed. With a complete backup you can also
+    replace everything; what is here now is saved to your downloads first.</p>
     <p class="hint">Verify reads a backup and checks it against what is stored, without touching your data \u2014 so you
     find out a backup is broken <b>before</b> you need it, not after.</p>
   </div>`;

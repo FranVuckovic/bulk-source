@@ -110,3 +110,48 @@ without changing the training split:
 
 The exact change/evidence/defer matrix is in `product-audit-v2.5.md`. No plan
 exercise, set, rep, RPE, rotation or block rule was changed in this pass.
+
+## v2.30 addendum: the log survives a wipe
+
+Chrome deletes the database when the phone is short of space, and in a test it
+did so under an open page. The app then opened as if it were new and said
+nothing. What stands in the way of that now:
+
+- a second copy of the whole log in localStorage, which that clean-up leaves
+  alone, a few seconds after every change and at once when the app is put away;
+- a question instead of an empty app when the log is gone, at the start and when
+  it disappears under an open page, with the running workout in the copy;
+- a complete backup file after every finished workout, and after a weigh-in when
+  the last one is older than two days. A switch in Settings turns it off, and
+  then a missing file is said once a week instead of after every workout;
+- "Send a copy", one file for another app. It says "sent", because more is not
+  known;
+- importing adds to the log. "Replace everything" is the second choice and is
+  still preceded by a safety file. Adding waits until the open workout is
+  finished when it would give that one another plan or other exercises. When the
+  backup has that workout finished, it is finished here too;
+- one line on Train when something about the copies is not right, the most
+  serious one only, each with a button that solves it. The full list is in Data &
+  backups, in Settings and in the Log.
+
+Judgement calls:
+
+- **A copy never replaces one that has something it lacks.** The better one is
+  set aside and offered until he adds it or deletes it. After "Replace
+  everything" the replaced log is there too, and so is a copy he passed over for
+  a file.
+- **While the question is on screen the database is locked.** One set logged
+  behind it is how the loss went unnoticed.
+- **A rotation trained after the loss moves behind the ones in the backup.** Both
+  logs have a rotation 1, and a rotation holds each session once.
+- **Pictures are in no second copy and in no automatic file.** There is no room.
+  Both say so, and an exported zip still has them. When the log goes under an open
+  page, that page still has them, and the question says so.
+- **An export with a range or without a part no longer counts as a backup.**
+- **An odd number is his, so it is restored and named.** The import used to refuse
+  the whole file for one, after the app itself had stored it. A value of the wrong
+  kind still stops it.
+- **No second copy, no silence.** When there is no room for one, or the browser
+  does not allow it, Train says so until a copy is sent, and then for a week not.
+
+No exercise, set, rep, RPE, rotation or block rule was changed.

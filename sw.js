@@ -20,7 +20,7 @@
  * is obvious from inside the app whether an update actually landed.
  */
 
-const VERSION = 'v2.29.0';
+const VERSION = 'v2.30.0';
 const CACHE = `bulk-${VERSION}`;
 
 const SHELL = [
@@ -30,19 +30,23 @@ const SHELL = [
   './css/app.css',
   './js/app.js',
   './js/analytics.js',
+  './js/backup.js',
   './js/calc.js',
   './js/cycle.js',
   './js/dates.js',
   './js/db.js',
   './js/demo.js',
   './js/export.js',
+  './js/merge.js',
   './js/photos.js',
   './js/plan.js',
   './js/plans.js',
   './js/library.js',
   './js/plausibility.js',
   './js/progress.js',
+  './js/safety-copy.js',
   './js/volume.js',
+  './js/ui/backups.js',
   './js/ui/body.js',
   './js/ui/charts.js',
   './js/ui/components.js',

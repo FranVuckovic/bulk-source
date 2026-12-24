@@ -33,11 +33,14 @@ import {
   claimSingleTab,
   parseStoreKey,
   snapshot,
+  countAll,
+  onCommit,
   confirmWorkingMax,
   requestPersistentStorage,
   storageEstimate,
   checkIntegrity,
   ALL_STORES,
+  FORMAT_VERSION,
 } from './db.js';
 import { prescribedSetCount, sortLogsByDate } from './progress.js';
 import { systemLoad, attemptMaxEffect, maxBeforeAttempt } from './calc.js';
@@ -63,7 +66,32 @@ import {
   projectedFinish,
   planCorrection,
 } from './cycle.js';
-import { buildExport, parseImport, validateImport, applyImport, verifyAgainst } from './export.js';
+import {
+  buildExport,
+  parseImport,
+  validateImport,
+  applyImport,
+  verifyAgainst,
+  withoutPhotoBytes,
+  withoutStraySets,
+} from './export.js';
+import { combine, intoBin } from './merge.js';
+import { writeCopy, readCopy, describeCopy, keepCopy, dropCopy, countsIn, isEmptyLog, isThere } from './safety-copy.js';
+import {
+  backupName,
+  backupStamp,
+  withStamp,
+  buildBackup,
+  buildSendCopy,
+  canBeRestored,
+  isFullBackup,
+  fileDueAfterWeighIn,
+  sendDue,
+  backupStatus,
+  backupFacts,
+  spokenTime,
+  whatIsIn,
+} from './backup.js';
 import {
   escape,
   fmtLoad,
@@ -96,6 +124,8 @@ import * as plan from './ui/plan.js';
 import * as settings from './ui/settings.js';
 import * as history from './ui/history.js';
 import * as calculator from './ui/calculator.js';
+import * as backups from './ui/backups.js';
+import { releaseAllImageUrls } from './photos.js';
 import { demoModeOn, setDemoMode, openDemoDatabase, seedDemoData, DEMO_ROTATIONS } from './demo.js';
 import { DEFAULT_PLAN_ID, PLAN_FILES, belongsTo, planIdOf, cycleSettingKeys, withSharedLibrary } from './plans.js';
 import { LIBRARY_URL, withExerciseLibrary } from './library.js';
@@ -120,6 +150,18 @@ const state = {
   updateVersion: null,
   shellReport: null,
   demo: false,
+
+  // The copies of the log, and what is to be said about them. `question` is on
+  // screen instead of the app while the log is empty and nobody knows why.
+  question: null,
+  copies: { latest: null, kept: null },
+  copyProblem: null,
+  savingFile: false,
+  fileNote: '',
+  backupLine: null,
+  backupFacts: null,
+  sendDue: null,
+  askToProtectAgain: false,
 
   logs: [],
   sets: [],
@@ -329,6 +371,22 @@ function buildHistory() {
   state.lastByExercise = latest;
 }
 
+/**
+ * An exercise in the open workout that this app does not have gets the name its
+ * id was made from.
+ *
+ * He added it, and the log came back from a copy that was made a few seconds
+ * before. The workout could not be drawn then, and that stopped the whole app,
+ * at every start: his log was there and he could not get at it.
+ */
+function nameUnknownExercises() {
+  const { swaps, extras } = state.deviations;
+  const unknown = [...Object.values(swaps ?? {}), ...(extras ?? []).map(({ ex }) => ex)].filter((id) => id && !state.plan.exercises[id]);
+  if (!unknown.length) return;
+  const named = unknown.map((id) => ({ id, name: id.replace(/^custom-/, '').replaceAll('-', ' ') }));
+  state.plan = state.plans[state.plan.meta.id] = withCustomExercises(state.plan, named);
+}
+
 /** Rebuilds the in-progress session from storage, so a reload loses nothing. */
 async function restoreActiveSession() {
   const settings = await readSettings(state.db);
@@ -361,6 +419,7 @@ async function restoreActiveSession() {
   // day used to un-trim itself the moment the app was reopened.
   state.readiness = active.readiness || 'normal';
   state.deviations = active.deviations || { swaps: {}, extras: [], addedSets: {}, exerciseNotes: {}, phaseSwaps: {} };
+  nameUnknownExercises();
   state.grips = active.grips || {};
   // Stored values are kilograms; the draft is labelled with the display unit.
   // v1 copied the raw kg straight into a field labelled lb, so a 90 kg session
@@ -592,7 +651,7 @@ async function saveSet(slotIndex, setIndex, values) {
 
   // Idempotent: a double tap, or a retried save, resolves to one row because
   // the logical key is a unique index rather than a convention.
-  const { set: written } = await putSetIdempotent(state.db, record, {
+  const { set: written, displaced } = await putSetIdempotent(state.db, record, {
     operationId: values.operationId ?? `${record.logicalKey}-${stamps.stamp}`,
   });
   state.loggedSets.set(key, written);
@@ -601,6 +660,11 @@ async function saveSet(slotIndex, setIndex, values) {
   // until the next full reload quietly removes them again — the same defect
   // that was fixed for the dated stores and missed here.
   state.sets = alive(await getAll(state.db, 'sets'));
+  // Logging a set again takes it out of the bin, and a swap puts one in. The bin
+  // of a moment ago still had it, and emptying that destroyed a set he had done.
+  if (displaced || state.deleted.some(({ store, id }) => store === 'sets' && id === written.id)) {
+    state.deleted = await deletedRecords(state.db);
+  }
 
   const asked = await applyAttemptMax(existing, written);
 
@@ -812,6 +876,7 @@ async function finishSession() {
   state.trainSessionId = state.position.nextSessionId;
   render();
 
+  state.fileNote = '';
   openSheet(`<div class="ttl">Session saved</div>
     <p style="text-align:center;margin:14px 0 4px;font-size:15px;color:var(--ink)"><b>${escape(session.id)} · ${escape(session.name)}</b></p>
     <p style="text-align:center;font-size:13px">${logged} of ${prescribed} sets${
@@ -821,7 +886,7 @@ async function finishSession() {
       isCustom
         ? `<p style="text-align:center;font-size:13px">Saved to History and analytics. The plan did not move; next in the rotation is still <b>${escape(
             state.position.nextSessionId
-          )}</b>.</p><button class="big mt" data-act="sheet-close">Done</button>`
+          )}</b>.</p>${backups.fileNote(state)}<button class="big mt" data-act="sheet-close">Done</button>`
         : state.cycleProgress.finished
         ? `<p style="text-align:center;font-size:13px">That completes <b>rotation ${state.cycle.sequence}</b>${
             state.cycleProgress.partial || state.cycleProgress.skipped
@@ -834,13 +899,19 @@ async function finishSession() {
               ? ` It also ends <b>${escape(state.boundary.fromName)}</b>. Review your working maxes before moving on.`
               : ''
           }</p>
+          ${backups.fileNote(state)}
           <button class="big mt" data-act="advance-cycle">Start rotation ${state.cycle.sequence + 1}</button>
           <button class="big ghost mt" data-act="sheet-close">Not yet</button>`
         : `<p style="text-align:center;font-size:13px">Next in the rotation: <b>${escape(
             state.position.nextSessionId
           )}</b> · ${state.cycleProgress.pending} still to do in rotation ${state.cycle.sequence}.</p>
+          ${backups.fileNote(state)}
           <button class="big mt" data-act="sheet-close">Done</button>`
-    }`);
+    }${backups.sendWhenDue(state)}`);
+
+  // Last, and nobody waits for it. The workout is stored and the sheet says so,
+  // and that is true whatever becomes of its file.
+  saveFileAfterwards();
 }
 
 /**
@@ -871,7 +942,7 @@ function refreshToday() {
  * question a new tick asks; nothing changes until it is answered.
  */
 function askIfStale() {
-  if (!state.activeLog || state.staleAnswered === state.activeLog.id || sheetIsOpen()) return;
+  if (state.question || !state.activeLog || state.staleAnswered === state.activeLog.id || sheetIsOpen()) return;
   const stale = train.staleSession(state.activeLog, [...state.loggedSets.values()], nowISO());
   if (stale) train.askQuestion(state, stale);
 }
@@ -883,7 +954,8 @@ function askIfStale() {
  * across midnight rolls over on its own rather than waiting to be reloaded.
  */
 async function rollOverIfNeeded() {
-  if (!state.db || !refreshToday()) return;
+  // First whether the log is still there: everything below reads it again.
+  if (!state.db || !(await logIsHere()) || state.question || !refreshToday()) return;
   // Readiness is about the day. With nothing open, yesterday's answer is not
   // today's; an open session keeps its own, restored from its log.
   if (!state.activeLog) state.readiness = 'normal';
@@ -977,6 +1049,634 @@ function clearDraftSection(section) {
     for (const [id] of body.MEASUREMENT_SITES) state.bodyDraft[`m-${id}`] = '';
     state.bodyDraft.measureTime = body.DEFAULT_MEASUREMENT_TIME;
   }
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
+   The log has to survive a wipe
+   ═══════════════════════════════════════════════════════════════════════ */
+
+/*
+ * The whole database can disappear without anybody touching anything: Chrome
+ * deletes it when the phone is short of space. The app then opened as if it were
+ * new, and training went on in it. This is what stands in the way of that now:
+ *
+ *   a second copy, in the one place the clean-up leaves alone (safety-copy.js);
+ *   a question instead of an empty app when the log is gone;
+ *   a look whether it is still there, each time the app is opened again;
+ *   a file after every workout, and a copy he can send off the phone (backup.js).
+ *
+ * None of it gets in the way of a save. No write waits for anything here, and
+ * what goes wrong is said and ends here. And none of it runs in demo mode: that
+ * log is invented, and these places belong to the real one.
+ */
+
+/** Where the second copy lives. Null where the browser refuses even to show it. */
+function copyStorage() {
+  try {
+    return globalThis.localStorage ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** Files and copies are made of the real log only. One of the demo could be added to it later. */
+function refuseInDemo() {
+  if (state.demo) throw new Error('This is demo data, so there is nothing to save.');
+}
+
+/** Settings the copies need, stored and in state together. */
+async function storeSettings(values) {
+  for (const [key, value] of Object.entries(values)) {
+    await writeSetting(state.db, key, value);
+    state.settings[key] = value;
+  }
+}
+
+/** This empty log is what he wants. Without it the next start would ask what happened. */
+const markStartedFresh = () => storeSettings({ startedFreshISO: nowISO() });
+
+/**
+ * Empty every store, with that mark in the same transaction. Another page of
+ * Bulk can look at any moment, and must never find it empty without the reason.
+ */
+async function emptyOnPurpose(stores) {
+  for (const store of stores) await request(store.clear());
+  await request(stores[ALL_STORES.indexOf('settings')].put({ key: 'startedFreshISO', value: nowISO() }));
+}
+
+/** Opened here and nowhere else, so that a closed connection is always noticed. */
+const openLog = () => openDatabase({ onClosed: () => logIsHere() });
+
+/**
+ * Open the log again after its connection was closed.
+ *
+ * The close comes before the deletion is done, and until it is, Chrome refuses
+ * to open the database. Asked once and at once, it gave no answer, and the page
+ * went on as if nothing had happened.
+ */
+async function openLogAgain(wait = 200) {
+  try {
+    return await openLog();
+  } catch (error) {
+    if (wait > 3000 || !['AbortError', 'UnknownError'].includes(error?.name)) throw error;
+    await new Promise((resolve) => setTimeout(resolve, wait));
+    return openLogAgain(wait * 2);
+  }
+}
+
+/** Why the log could not be opened again. Null while it can be. `showFailure` says it. */
+let notOpened = null;
+
+/** How many rows each store holds. Through a new connection when the old one was closed. */
+async function countLog() {
+  try {
+    return await countAll(state.db);
+  } catch {
+    state.db = await openLogAgain();
+    return countAll(state.db);
+  }
+}
+
+/**
+ * Put the question about an empty log on screen, or take it away with null.
+ *
+ * While it is there nothing can be written, except by its answer. A tap that
+ * was still on its way would otherwise store its set, alone, in the empty
+ * database behind the question.
+ */
+function ask(question) {
+  state.question = question;
+  if (question) blockWrites('Your log is not on this phone right now. Answer the question on the screen first.');
+  else allowWrites();
+}
+
+/*
+ * An import, an erase and an answer to the question change everything at once.
+ * Until `state` has been read again, "the database does not have what this page
+ * shows" means nothing. An answer that fails leaves the question where it was.
+ */
+let changing = 0;
+async function changeEverything(work) {
+  changing += 1;
+  if (state.question) allowWrites();
+  try {
+    return await work();
+  } finally {
+    changing -= 1;
+    if (state.question) ask(state.question);
+  }
+}
+
+/**
+ * Read everything again after something was added to the log, and keep what he
+ * was typing: a weigh-in that is not saved yet, the note of the open workout.
+ *
+ * On a new day the Body form starts again, as it does without a loss. The page
+ * had been open all night, and with yesterday's form his morning weigh-in was
+ * stored under yesterday.
+ */
+async function adoptWithDrafts() {
+  const { bodyDraft, draft, activeLog, todayISO: day } = state;
+  await adoptStoredState();
+  if (state.todayISO === day) state.bodyDraft = bodyDraft;
+  if (activeLog && activeLog.id === state.activeLog?.id) state.draft = draft;
+}
+
+/* ── the second copy ─────────────────────────────────────────────────── */
+
+/*
+ * The last snapshot this page took, without the pictures. With what is in
+ * `state` it is the whole log, should the database go away. See `logInMemory`.
+ */
+let lastTaken = null;
+
+async function takeSnapshot() {
+  const taken = await snapshot(state.db);
+  // An empty one is what a wipe looks like, and must not take the place of the
+  // last one that had something in it.
+  if (!isEmptyLog(countsIn(taken.data))) lastTaken = withoutPhotoBytes(taken);
+  return taken;
+}
+
+const COPY_WAIT = 3000;
+const COPY_WAIT_MOST = 20000;
+const copying = { timer: 0, wait: COPY_WAIT, since: null };
+
+/** Something was saved: bring the second copy up to date in a few seconds. */
+function copySoon(wait = copying.wait) {
+  copying.since ??= Date.now();
+  clearTimeout(copying.timer);
+  // Typing a note saves with every letter. The copy waits for a pause in it,
+  // but not until he has finished writing.
+  const left = copying.since + COPY_WAIT_MOST - Date.now();
+  copying.timer = setTimeout(copyNow, Math.max(0, Math.min(wait, left)));
+}
+
+/** Write it now, if anything was saved since the last one. Never rejects. */
+async function copyNow() {
+  if (copying.since == null || state.demo || state.question) return;
+  clearTimeout(copying.timer);
+  copying.since = null;
+  const started = Date.now();
+  const answer = await writeCopy(copyStorage(), takeSnapshot, { appVersion: state.buildVersion });
+  // A long log on a slow phone takes longer to pack, so it is packed less often.
+  copying.wait = Math.min(COPY_WAIT_MOST, Math.max(COPY_WAIT, 20 * (Date.now() - started)));
+  state.copyProblem = answer.ok ? null : answer;
+  readAboutCopies();
+  paintBackups();
+}
+
+/** What the copies say about themselves. Read after every change to them, not on every render. */
+function readAboutCopies() {
+  if (state.demo) return;
+  const storage = copyStorage();
+  state.copies = { latest: describeCopy(storage), kept: describeCopy(storage, 'kept') };
+}
+
+/** Would adding the older copy change nothing any more? */
+async function olderCopyIsInTheLog() {
+  const copy = readCopy(copyStorage(), 'kept');
+  return copy.ok && !!whatAddingDoes(await takeSnapshot(), copy.snapshot)?.nothingNew;
+}
+
+/**
+ * Everything in the older copy is in the log now, so it can go.
+ *
+ * The log is copied first, and only then is the older copy deleted: at no
+ * moment is the database the only place. When there is no room for both, the
+ * older one makes room, and the log is copied right after.
+ */
+async function forgetOlderCopy() {
+  copying.since ??= Date.now();
+  await copyNow();
+  if (state.copyProblem?.reason !== 'failed') await dropCopy(copyStorage(), 'kept');
+  if (state.copyProblem) copySoon(0);
+  readAboutCopies();
+}
+
+/**
+ * Work out what Train and Settings say about the copies. Here, because a view
+ * calculates nothing.
+ */
+function lookAtBackups() {
+  if (state.demo) return;
+  const { settings, storage, copies } = state;
+  const about = {
+    now: new Date(),
+    logs: state.logs,
+    storage,
+    kept: copies.kept,
+    copyProblem: state.copyProblem,
+    lastBackupAtISO: settings.lastBackupAtISO,
+    lastBackupISO: settings.lastBackupISO,
+    lastSentAtISO: settings.lastSentAtISO,
+  };
+  state.backupLine = backupStatus({
+    ...about,
+    putAwayAtISO: settings.protectPutAwayAtISO,
+    saving: state.savingFile,
+    filesOff: !settings.backupAfterWorkout,
+  });
+  state.backupFacts = backupFacts({ ...about, copy: copies.latest });
+  state.sendDue = sendDue(about);
+}
+
+/**
+ * The same, for what changed by itself: a copy written, a file saved.
+ *
+ * Only the lines about it are drawn again. A whole render would take the
+ * keyboard away from a weigh-in he is typing.
+ */
+function paintBackups() {
+  lookAtBackups();
+  const line = document.getElementById('backup-line');
+  if (line) line.innerHTML = backups.statusLine(state);
+  const facts = document.getElementById('backup-facts');
+  if (facts) facts.innerHTML = backups.factLines(state);
+  const health = document.getElementById('backup-health');
+  if (health) health.textContent = backups.health(state);
+}
+
+/* ── when the log is gone ────────────────────────────────────────────── */
+
+/**
+ * What to ask when there is nothing in the database. Null when there is, and
+ * when he has said that this is how he wants it.
+ */
+function questionForEmptyLog() {
+  if (state.settings.startedFreshISO || !isEmptyLog(state.integrity?.counts)) return null;
+  let unreadable = null;
+  for (const slot of ['latest', 'kept']) {
+    const copy = readCopy(copyStorage(), slot);
+    if (copy.ok) return questionAbout(copy, slot);
+    if (isThere(copy)) unreadable ??= { kind: 'unreadable', message: copy.message };
+  }
+  return unreadable ?? { kind: 'new' };
+}
+
+/** The question about a log that can be put back, from the second copy or from this page's memory. */
+function questionAbout(copy, slot) {
+  const { data } = copy.snapshot;
+  const openId = data.settings.find((row) => row.key === 'activeSessionLogId')?.value ?? null;
+  const open = data.sessionLogs.find((log) => log.id === openId && !log.endedAt && !log.deletedAtISO);
+  const { kept } = state.copies;
+  return {
+    kind: 'copy',
+    slot,
+    // Set aside after an earlier loss, and often the bigger one of the two.
+    older: slot !== 'kept' && kept?.ok ? whatIsIn(kept) : null,
+    ...copy,
+    has: whatIsIn(copy),
+    savedAt: spokenTime(copy.atISO, new Date()),
+    openWorkout: open?.sessionId ?? null,
+  };
+}
+
+/** Does this page show anything he logged? */
+const showsALog = () =>
+  !!state.maxes.size ||
+  [state.logs, state.sets, state.daily, state.measurements, state.niggles, state.media, state.maxHistory, state.deleted].some(
+    (rows) => rows?.length
+  );
+
+/**
+ * The log as this page still has it, after the database was deleted under it.
+ *
+ * `state` is read back from the database after every write, so it has whatever
+ * was saved, up to the last tap. It is not all of a log: some of what is in the
+ * bin, the other plan's rotations and most settings are not in it. Those come
+ * from the last snapshot, which is a few seconds older, or from the second copy
+ * when this page has not been open long enough to take one.
+ */
+function logInMemory() {
+  const base = (lastTaken ?? readCopy(copyStorage()).snapshot)?.data;
+  const binned = (store) => (state.deleted || []).filter((entry) => entry.store === store).map((entry) => entry.row);
+  const before = new Map((base?.settings ?? []).map((row) => [row.key, row.value]));
+  const { sequence } = cycleSettingKeys(state.plan.meta.id);
+  const pointers = { activeSessionLogId: state.activeLog?.id ?? null };
+  // The open workout can have one in it that the snapshot does not know yet.
+  if (state.settings.customExercises?.length) pointers.customExercises = state.settings.customExercises;
+  if ((before.get('activePlanId') ?? DEFAULT_PLAN_ID) !== state.activePlanId) pointers.activePlanId = state.activePlanId;
+  if (Number(before.get(sequence) ?? 1) !== state.cycle.sequence) pointers[sequence] = state.cycle.sequence;
+
+  const held = {
+    sessionLogs: [...binned('sessionLogs'), ...state.logs, state.activeLog],
+    sets: [...binned('sets'), ...state.sets, ...state.loggedSets.values()],
+    maxes: state.maxes.values(),
+    maxHistory: state.maxHistory,
+    auditLog: state.auditLog,
+    cycles: state.cycles,
+    settings: Object.entries(pointers).map(([key, value]) => ({ key, value })),
+  };
+  for (const store of ['daily', 'measurements', 'niggles', 'media']) held[store] = [...binned(store), ...state[store]];
+
+  /*
+   * The snapshot can be older than a deletion. What was emptied out of the bin
+   * since then is only in the snapshot, and there it is still alive. A workout
+   * in the bin has its sets with it, and those are in no list of this page.
+   */
+  const known = new Set((base?.auditLog ?? []).map((entry) => entry.id));
+  const binnedSince = new Map(
+    state.auditLog
+      .filter((entry) => entry.action === 'delete' && !known.has(entry.id))
+      .map((entry) => [`${entry.entity === 'sessionLog' ? 'sessionLogs' : entry.entity}:${entry.entityId}`, entry.atISO])
+  );
+  const inBin = (store, row, atISO) => (atISO && !row.deletedAtISO ? intoBin(store, row, atISO) : row);
+
+  const keys = { maxes: 'exerciseId', settings: 'key' };
+  const data = {};
+  for (const store of ALL_STORES) {
+    const key = keys[store] ?? 'id';
+    const rows = new Map();
+    // The later one stands, so the snapshot first and then what is on screen.
+    for (const row of base?.[store] ?? []) rows.set(row[key], inBin(store, row, binnedSince.get(`${store}:${row[key]}`)));
+    for (const row of held[store]) if (row) rows.set(row[key], row);
+    data[store] = [...rows.values()];
+  }
+  const workouts = new Map(data.sessionLogs.map((log) => [log.id, log]));
+  data.sets = data.sets.map((set) => inBin('sets', set, workouts.get(set.sessionLogId)?.deletedAtISO));
+  return withoutStraySets({ format: FORMAT_VERSION, takenAtISO: nowISO(), kind: 'json-snapshot', data });
+}
+
+let looking = null;
+
+/**
+ * Is the log this page shows still in the database? False when it has gone, and
+ * then the question about it is on screen.
+ *
+ * Chrome's clean-up deletes it under an open page, and the page goes on showing
+ * what it has in memory. Asked when the app is opened again, every minute, when
+ * the connection closes, and when a write is refused, which is what a write
+ * after the deletion always is.
+ *
+ * Not in a tab that another tab has taken over: what that one shows is old.
+ */
+function logIsHere() {
+  if (!state.db || state.demo || state.question || state.readOnly || changing) return Promise.resolve(true);
+  looking ??= lookForLog()
+    .then((isHere) => {
+      notOpened = null;
+      return isHere;
+    })
+    // No answer is not "it is gone". The next save says what is wrong.
+    .catch((error) => {
+      console.error(error);
+      notOpened = error;
+      return true;
+    })
+    .finally(() => {
+      looking = null;
+    });
+  return looking;
+}
+
+async function lookForLog() {
+  // A closed connection alone loses nothing: the log may well be there behind a
+  // new one.
+  const counts = await countLog();
+  // An import or an erase that began in the meantime explains an empty database.
+  if (changing || !isEmptyLog(counts) || !showsALog()) return true;
+  /*
+   * A wipe takes the settings too. When they still say that he wanted it empty,
+   * he erased it, or started empty, in another page of Bulk. This page then
+   * called the log gone, wrote its own log back into the second copy, and one
+   * tap undid the erase.
+   */
+  if ((await readSettings(state.db)).startedFreshISO) {
+    lastTaken = null;
+    train.resetSessionState(state);
+    await adoptStoredState();
+    readAboutCopies();
+    closeSheet();
+    render();
+    return true;
+  }
+  await askWhatIsGone();
+  return false;
+}
+
+async function askWhatIsGone() {
+  const rescued = logInMemory();
+  const visible = (store) => alive(rescued.data[store]).length;
+  const question = questionAbout(
+    {
+      snapshot: rescued,
+      atISO: rescued.takenAtISO,
+      workouts: visible('sessionLogs'),
+      weighIns: visible('daily'),
+      measurements: visible('measurements'),
+      // The pictures are still in this page's memory. They are in no copy.
+      photosLeftOut: 0,
+      picturesHere: alive(rescued.data.media).filter((photo) => photo.imageBytes?.length).length,
+    },
+    'memory'
+  );
+  // At once, because from here on nothing may be written to the empty database.
+  ask(question);
+  // A set he was typing is kept when its sheet closes. See `keepStepDraft`.
+  const { stepDrafts } = state;
+  closeSheet();
+  question.halfTyped = state.stepDrafts !== stepDrafts;
+  render();
+  window.scrollTo(0, 0);
+
+  // And to where it survives: this page can be closed at any moment.
+  question.stored = writeCopy(copyStorage(), rescued, { appVersion: state.buildVersion });
+  question.inMemoryOnly = !(await question.stored).ok;
+  copying.since = null;
+  clearTimeout(copying.timer);
+  readAboutCopies();
+  if (question.inMemoryOnly && state.question === question) render();
+}
+
+/**
+ * What adding this would do. Null when that cannot be worked out: a file can
+ * hold something nobody has thought of. It can still take the place of
+ * everything, and on an empty phone that is all he wants from it.
+ */
+function whatAddingDoes(taken, incoming) {
+  try {
+    return combine(taken, incoming, { plans: state.plans }).report;
+  } catch (error) {
+    console.error(error);
+    return null;
+  }
+}
+
+/**
+ * He chose a file although there was a copy. What only the copy has, like a max
+ * or a corrected set of the last days, was gone with the next copy that was
+ * made. It is set aside instead, and Train offers to add it.
+ */
+async function keepWhatTheFileLacks(taken) {
+  if (state.question?.kind !== 'copy') return;
+  // The copy as it is stored. The open page can know more, like the pictures,
+  // and Train then offered an older copy in which none of that was.
+  const copy = readCopy(copyStorage());
+  if (!copy.ok || whatAddingDoes(taken, copy.snapshot)?.nothingNew) return;
+  await keepCopy(copyStorage());
+  readAboutCopies();
+}
+
+/**
+ * The workout that has to be finished before this can be added, or null.
+ *
+ * An open workout keeps the plan it was started in, and that plan is then the
+ * one he is on. The sheet promised the plan of the backup, and he ended up in
+ * the other one. Switching the plan in Settings waits for the same thing.
+ *
+ * It can also get another rotation, and in some rotations a session has other
+ * exercises. Its sets are stored by their place in it, so one that he had done
+ * was then shown under the exercise that is at that place there.
+ *
+ * Not when nothing is open afterwards. A copy can be from before he finished,
+ * and a file from after it. Told to finish or discard that workout first, he
+ * could put it in the bin, and there it stayed when the file was added.
+ */
+function finishFirst(adds) {
+  const { activeLog, question, plan } = state;
+  if (!activeLog || question || !adds || adds.nothingNew || !adds.openWorkout) return null;
+  const exercisesIn = (rotation) => resolveSession(plan, { rotation, sessionId: activeLog.sessionId }).slots.map(({ ex }) => ex).join();
+  const isMoved = adds.plan.id !== plan.meta.id || exercisesIn(adds.openWorkout.rotation) !== exercisesIn(activeLog.cycleSequence);
+  return isMoved ? activeLog.sessionId : null;
+}
+
+/**
+ * Bring another log into this one: read what is here, work out the two
+ * together, and write that.
+ *
+ * All in one transaction. Between a snapshot and an import after it, a set
+ * could be saved that is in neither. `asItWas` is for the second copy and an
+ * empty database: that is a restore of this very log, settings included, and
+ * there is nothing to work out. When the database turns out not to be empty,
+ * because another tab put the log back first, it is added like anything else.
+ */
+function bringIn(incoming, { asItWas = false } = {}) {
+  return withTransaction(state.db, [...ALL_STORES], 'readwrite', async (stores, tx) => {
+    const rows = await Promise.all(stores.map((store) => request(store.getAll())));
+    const here = { data: Object.fromEntries(ALL_STORES.map((store, i) => [store, rows[i]])) };
+    const { combined, report } =
+      asItWas && isEmptyLog(countsIn(here.data))
+        ? { combined: incoming, report: null }
+        : combine(here, incoming, { plans: state.plans });
+    if (!report?.nothingNew) {
+      await applyImport(state.db, combined, {
+        request,
+        withTransaction: (_db, names, _mode, body) => body(names.map((name) => tx.objectStore(name)), tx),
+      });
+    }
+    return { combined, report };
+  });
+}
+
+/* ── the file after a workout ────────────────────────────────────────── */
+
+/** Something went wrong, and the message says all of it. The usual advice is not added. */
+class Told extends Error {}
+
+/**
+ * Hand a backup to the browser. One that Bulk itself would refuse is handed over
+ * too, because everything is in it, and it does not count as a backup: nobody
+ * looks for another one while the screen says that there is one.
+ */
+function handOver({ bytes, text, name, type, restorable }) {
+  downloadBytes(bytes ?? text, name, type);
+  if (!restorable) throw new Told('Bulk made a file but cannot read it back. Do not count on it. Your log is fine.');
+}
+
+let lastFile = Promise.resolve();
+
+/** A complete backup file, handed to the browser. One at a time. */
+function makeBackupFile() {
+  const file = lastFile.then(async () => {
+    state.savingFile = true;
+    paintBackups();
+    try {
+      // The time first: a workout finished while the log is being read counts
+      // as not in the file, and not the other way round.
+      const now = new Date();
+      const made = await buildBackup(await takeSnapshot(), { now, appVersion: state.buildVersion });
+      handOver(made);
+      await storeSettings(made.stamp);
+      return made;
+    } finally {
+      state.savingFile = false;
+      paintBackups();
+    }
+  });
+  lastFile = file.catch(() => {});
+  return file;
+}
+
+/** One line in the sheet that is open, about the file. False when that sheet is not there. */
+function sayAboutFile(text) {
+  state.fileNote = text;
+  const note = document.getElementById('file-note');
+  if (note) note.textContent = text;
+  return !!note;
+}
+
+/**
+ * The file after a workout, a weigh-in or an import. Never rejects, and nobody
+ * waits for it: what was just saved is saved, whatever becomes of its file.
+ *
+ * Chrome does not say what became of a download. It can ask first, or be told
+ * never to allow one. So the app says that the file was made, and where it
+ * should be, and not that it is there.
+ */
+async function saveFileAfterwards() {
+  if (state.demo || !state.settings.backupAfterWorkout) return;
+  try {
+    sayAboutFile('Making a backup file…');
+    await makeBackupFile();
+    sayAboutFile('A backup file was made. It should be in your downloads.');
+  } catch (error) {
+    console.error(error);
+    if (!(await logIsHere())) return;
+    const text = error instanceof Told ? error.message : 'Only the backup file could not be made. What you logged is saved.';
+    if (sayAboutFile(text) || sheetIsOpen()) return;
+    openSheet(`<div class="ttl">No backup file</div>
+      <p style="text-align:center;margin:14px 0;font-size:14px;color:var(--ink)">${text}</p>
+      <button class="big" data-act="save-file">Try again</button>
+      <button class="big ghost mt" data-act="sheet-close">Close</button>`);
+  }
+}
+
+/**
+ * Back from putting the star on it in Chrome: the same question, asked again.
+ *
+ * The address opened Bulk there too, and that page took over from this one. He
+ * is here again, so this one takes over in turn, with everything read again.
+ * Otherwise the way to protect his log ends in a warning about a second tab.
+ */
+async function backFromTheStar() {
+  if (state.readOnly) {
+    state.tabLock?.release();
+    state.readOnly = false;
+    claimTab();
+    await adoptWithDrafts();
+    render();
+  }
+  if (await ctx.protectStorage()) backups.nowProtected();
+  else backups.stillNotProtected();
+}
+
+/**
+ * Leaving the app is the last sure moment to write the second copy, and coming
+ * back is when the log can be gone: `rollOverIfNeeded` looks first.
+ */
+function wireSecondCopy() {
+  onCommit(({ db }) => {
+    if (db === state.db) copySoon();
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) copyNow();
+    else if (state.askToProtectAgain) backFromTheStar().catch(showFailure);
+  });
+  window.addEventListener('pagehide', () => copyNow());
+  // A log from before this version has no copy yet, and one from the last visit
+  // may have been closed too fast. Not at once: the first screen comes first.
+  copySoon(1500);
 }
 
 /* ═══════════════════════════════════════════════════════════════════════
@@ -1083,10 +1783,11 @@ function versionLabel() {
 }
 
 function render() {
-  document.getElementById('ttl').textContent = TABS[state.tab];
+  document.getElementById('ttl').textContent = state.question ? 'Bulk' : TABS[state.tab];
 
   document.body.classList.toggle('demo', state.demo);
   document.getElementById('demostrip').hidden = !state.demo;
+  document.body.classList.toggle('asking', !!state.question);
 
   const version = document.getElementById('ver');
   version.textContent = versionLabel();
@@ -1096,7 +1797,18 @@ function render() {
   // letter used to live here and duplicated the session header directly below
   // it; where you are in 33 rotations is the thing worth carrying everywhere.
   document.getElementById('chip').textContent = `Rotation ${state.cycle.sequence}/${state.plan.meta.rotations}`;
-  document.getElementById('view').innerHTML = staleBanner() + updateBanner() + screenFor(state.tab);
+  lookAtBackups();
+  // The question comes before every screen. Behind it is an app that looks new,
+  // and one workout logged there is how the loss went unnoticed the last time.
+  // No update is offered next to it: a reload would drop what this page holds.
+  const view = document.getElementById('view');
+  const unfolded = [...view.querySelectorAll('.settings-group')].map((group) => group.open);
+  view.innerHTML = staleBanner() + (state.question ? backups.questionView(state) : updateBanner() + screenFor(state.tab));
+  // A switch in Settings draws the screen again. The part he has open stays
+  // open, or every tap in it would fold it away under his finger.
+  view.querySelectorAll('.settings-group').forEach((group, i) => {
+    group.open = unfolded[i] ?? group.open;
+  });
 
   for (const key of BOTTOM_TABS) {
     document.getElementById(`n-${key}`).classList.toggle('on', key === state.tab);
@@ -1206,6 +1918,10 @@ const ctx = {
     // only this section. Tape readings being typed alongside it are untouched.
     clearDraftSection('daily');
     await reloadDated('daily');
+    state.fileNote = '';
+    // On a rest day, or a week without training, this is what keeps the last
+    // file from getting old. Not waited for, like the one after a workout.
+    if (fileDueAfterWeighIn({ now: new Date(), lastBackupAtISO: state.settings.lastBackupAtISO })) saveFileAfterwards();
     return { id: written };
   },
 
@@ -1305,17 +2021,31 @@ const ctx = {
    * rather than marking them, which is why it lives behind two confirmations.
    */
   async emptyBin() {
-    const doomed = state.deleted || [];
-    for (const entry of doomed) {
-      if (entry.store === 'sessionLogs') {
-        await deleteSessionCascade(state.db, entry.id);
-      } else {
-        await remove(state.db, entry.store, entry.id);
+    return changeEverything(async () => {
+      copying.since ??= Date.now();
+      await copyNow();
+      // What is in the bin now, not what this page last saw in it.
+      const doomed = await deletedRecords(state.db);
+      for (const entry of doomed) {
+        if (entry.store === 'sessionLogs') {
+          await deleteSessionCascade(state.db, entry.id);
+        } else {
+          await remove(state.db, entry.store, entry.id);
+        }
       }
-    }
-    await loadEverything();
-    buildHistory();
-    return doomed.length;
+      if (doomed.length && isEmptyLog(await countAll(state.db))) {
+        // That was all there was. An empty log is what he asked for, so the
+        // next start must neither ask about it nor offer to bring it back. Not
+        // so for a copy that waits for his answer: that one is of another log.
+        if (state.copyProblem?.reason !== 'waiting') await dropCopy(copyStorage(), 'latest');
+        await markStartedFresh();
+        lastTaken = null;
+        readAboutCopies();
+      }
+      await loadEverything();
+      buildHistory();
+      return doomed.length;
+    });
   },
 
   /** Put one back, from the recovery centre. */
@@ -1340,28 +2070,30 @@ const ctx = {
    * Selective by date range and by content type.
    */
   async exportZip(options = {}) {
+    refuseInDemo();
     /*
-     * `lastBackupISO` is written BEFORE the snapshot, so the archive contains
-     * the same settings the database does.
+     * Only a complete export counts as a backup. A date range or an unticked
+     * box used to set the same "last backup" date, and a log can be half gone
+     * while the screen says that it was backed up today. Which one this is
+     * follows from what is in it, so it is put together once without the
+     * pictures to find out.
      *
-     * Written after, it was a setting the database had and the backup did not,
-     * which meant every export failed the app's own "verify a backup restores"
-     * check the moment it was taken — *settings: 4 records in the backup
-     * against 5 stored*. A verifier that cries wolf on a good backup is worse
+     * The date goes into the file before it goes into the database. Written
+     * after the snapshot, it was a setting the database had and the backup did
+     * not, and every export failed the app's own "verify a backup restores" the
+     * moment it was taken. A verifier that cries wolf on a good backup is worse
      * than no verifier: it teaches you to ignore the one time it is right.
-     * Importing that archive then rolled the setting back, so a restore quietly
-     * forgot when you last backed up.
-     *
-     * The cost of this order is that a failed export leaves the date optimistic
-     * by one attempt — and a failure is loud, because every write path in the
-     * app reports.
+     * Written to the database first, it says that a file was saved which may
+     * still fail.
      */
-    await writeSetting(state.db, 'lastBackupISO', todayISO());
-    state.settings.lastBackupISO = todayISO();
-
-    const payload = await snapshot(state.db);
-    const { zip, meta } = buildExport(payload, state.plan, options);
-    downloadBytes(zip, `bulk-export-${todayISO()}.zip`, 'application/zip');
+    const now = new Date();
+    // One set without its workout makes a restore refuse the whole file.
+    const taken = withoutStraySets(await takeSnapshot());
+    const isWhole = isFullBackup(buildExport(withoutPhotoBytes(taken), state.plan, options).meta);
+    const { zip, meta } = buildExport(isWhole ? withStamp(taken, backupStamp(now)) : taken, state.plan, options);
+    const name = backupName(now, 'zip').replace('backup', 'export');
+    handOver({ bytes: zip, name, type: 'application/zip', restorable: !isWhole || canBeRestored(zip) });
+    if (isWhole) await storeSettings(backupStamp(now));
     return meta;
   },
 
@@ -1798,18 +2530,35 @@ const ctx = {
     state.readiness = value;
     if (state.activeLog) {
       state.activeLog = await patchSessionLog(state.db, state.activeLog.id, { readiness: value });
+      // `entityId`, like every other entry. As its own `id` it was stored over
+      // whatever entry had that number already.
       await put(state.db, 'auditLog', {
-        atISO: nowISO(), entity: 'sessionLog', action: 'readiness', id: state.activeLog.id, from, to: value,
+        atISO: nowISO(), entity: 'sessionLog', action: 'readiness', entityId: state.activeLog.id, from, to: value,
       });
     }
     render();
   },
 
-  /** A plain JSON file with every record in it, offered before anything is lost. */
-  async downloadBackup({ label = 'backup' } = {}) {
-    const payload = await snapshot(state.db);
+  /**
+   * A plain JSON file with every record in it, offered before anything is lost.
+   *
+   * It is complete, photos included, so it counts as a backup. The one taken
+   * before an import does not: what is about to be stored is not in it. And
+   * that one may be a file Bulk cannot read back, unless it `isOnlyOne`: then
+   * nothing goes on.
+   * The answer is the name of the file.
+   */
+  async downloadBackup({ label = 'backup', isOnlyOne = label === 'backup' } = {}) {
+    refuseInDemo();
+    const now = new Date();
+    const counts = label === 'backup';
+    const taken = withoutStraySets(await takeSnapshot());
+    const payload = counts ? withStamp(taken, backupStamp(now)) : taken;
     const bytes = new TextEncoder().encode(JSON.stringify(payload, null, 2));
-    downloadBytes(bytes, `bulk-${label}-${todayISO()}.json`, 'application/json');
+    const name = backupName(now, 'json').replace('backup', label);
+    handOver({ bytes, name, type: 'application/json', restorable: !isOnlyOne || canBeRestored(bytes) });
+    if (counts) await storeSettings(backupStamp(now));
+    return name;
   },
 
   /**
@@ -1819,48 +2568,279 @@ const ctx = {
    * store at a time, with no validation and no way back. Importing into a
    * populated database silently replaced settings and any store the archive
    * happened to contain.
+   *
+   * What adding it would do is worked out here too, on the log as it is now, so
+   * that he reads it before he decides. It is worked out again when he does.
    */
   async stageImport(file) {
     const bytes = new Uint8Array(await file.arrayBuffer());
-    const parsed = parseImport(bytes);
-
-    const current = {};
-    for (const store of ALL_STORES) current[store] = (await getAll(state.db, store)).length;
-
-    const report = validateImport(parsed, { current });
-    state.pendingImport = report.ok ? { parsed, report, name: file.name } : null;
+    let parsed;
+    try {
+      parsed = parseImport(bytes);
+    } catch (error) {
+      // A picture, or half a download. Nothing failed to save, so it is said
+      // where the other problems of a file are said.
+      state.pendingImport = null;
+      return { ok: false, message: error.message, problems: [], warnings: [] };
+    }
+    const taken = await takeSnapshot();
+    const current = countsIn(taken.data);
+    const report = validateImport(parsed, { current, oddNumbers: 'say' });
+    const adds = report.ok ? whatAddingDoes(taken, parsed) : null;
+    state.pendingImport = report.ok
+      ? {
+          parsed,
+          report,
+          name: file.name,
+          madeAt: spokenTime(report.takenAtISO, new Date()),
+          isEmptyHere: isEmptyLog(current),
+          adds,
+          finishFirst: finishFirst(adds),
+        }
+      : null;
     return report;
   },
 
+  /** The same first step for the older copy that was set aside. */
+  async stageOlderCopy() {
+    const copy = readCopy(copyStorage(), 'kept');
+    const adds = copy.ok ? whatAddingDoes(await takeSnapshot(), copy.snapshot) : null;
+    state.pendingImport = copy.ok
+      ? {
+          parsed: copy.snapshot,
+          copy: { ...copy, savedAt: spokenTime(copy.atISO, new Date()) },
+          adds,
+          finishFirst: finishFirst(adds),
+        }
+      : null;
+    return copy;
+  },
+
   /**
-   * Step two: apply, in one transaction across every affected store. Either the
-   * whole restore lands or the database is untouched.
+   * Step two: add it to the log. Nothing here goes away.
+   *
+   * A file and the older copy both come through this. When it is in, there is a
+   * new file with both logs in it, because no file has that yet.
+   */
+  async addStagedImport() {
+    const staged = state.pendingImport;
+    // A second tap on the same button, while the first is being done.
+    if (!staged && changing) return null;
+    if (!staged) throw new Error('Choose the backup again. Nothing has been changed.');
+    state.pendingImport = null;
+
+    const result = await changeEverything(async () => {
+      await countLog();
+      const { combined, report } = await bringIn(staged.parsed);
+      const taken = await takeSnapshot();
+      const check = verifyAgainst(combined, taken);
+      await keepWhatTheFileLacks(taken);
+      ask(null);
+      await adoptWithDrafts();
+      return { report, check };
+    });
+    // When everything in the older copy is in the log now, it has been answered.
+    // Also when that came with a file: the line on Train then offered nothing.
+    if (result.check.ok && (staged.copy || (await olderCopyIsInTheLog()))) await forgetOlderCopy();
+    state.fileNote = '';
+    render();
+    if (!result.report.nothingNew) saveFileAfterwards();
+    return result;
+  },
+
+  /**
+   * Step two, the other choice: replace everything, in one transaction across
+   * every affected store. Either the whole restore lands or the database is
+   * untouched.
    *
    * A safety export is taken first, because the thing being replaced is the
-   * only copy of months of training.
+   * only copy of months of training. The second copy keeps it as well. Where
+   * there is none, that file is all that is left and nobody knows whether it
+   * arrived: `file` is its name then, and nothing is replaced before he has
+   * looked.
    */
-  async applyStagedImport() {
+  async applyStagedImport({ sawTheFile = false } = {}) {
+    refuseInDemo();
     const staged = state.pendingImport;
     if (!staged) throw new Error('nothing staged to import');
 
-    await ctx.downloadBackup({ label: 'before-import' });
+    if (!sawTheFile) {
+      const copy = await writeCopy(copyStorage(), takeSnapshot, { appVersion: state.buildVersion });
+      const file = await ctx.downloadBackup({ label: 'before-import', isOnlyOne: !copy.ok });
+      if (!copy.ok) return { file };
+    }
 
-    const restored = await applyImport(state.db, staged.parsed, { withTransaction, request });
-    const modes = staged.report.modes || {};
-    state.pendingImport = null;
+    return changeEverything(async () => {
+      await countLog();
+      const restored = await applyImport(state.db, staged.parsed, { withTransaction, request });
+      const modes = staged.report.modes || {};
+      state.pendingImport = null;
+      await keepWhatTheFileLacks(await takeSnapshot());
+      ask(null);
 
-    // The backup's settings are now the settings: its active plan, each plan's
-    // rotation pointer, its units. Re-read all of them, not just the records.
-    await adoptStoredState();
+      // The backup's settings are now the settings: its active plan, each plan's
+      // rotation pointer, its units. Re-read all of them, not just the records.
+      await adoptStoredState();
+      render();
+      return { restored, modes };
+    });
+  },
+
+  /* ═══════════════════════════════════════════════════════════════════════
+     The answers about an empty log, and the copies
+     ═══════════════════════════════════════════════════════════════════════ */
+
+  /**
+   * "Put it back": the second copy becomes the log again.
+   *
+   * In one transaction, like every import, and compared with the copy when it
+   * is in. The copy stays until that comparison is right.
+   */
+  async putCopyBack() {
+    const { question } = state;
+    if (question?.kind !== 'copy' || changing) return null;
+
+    const check = await changeEverything(async () => {
+      await countLog();
+      const { combined } = await bringIn(question.snapshot, { asItWas: true });
+      const compared = verifyAgainst(combined, await snapshot(state.db));
+      ask(null);
+      await adoptWithDrafts();
+      return compared;
+    });
+    if (question.slot === 'kept' && check.ok) await forgetOlderCopy();
+    else await copyNow();
     render();
-    return { restored, modes };
+    return { check, back: question };
+  },
+
+  /**
+   * "Start empty", and "I'm new here". The copy is set aside, not deleted.
+   *
+   * What this page still has and no copy could be made of goes into a file
+   * first, and nothing else happens until he has seen that file. Whether a
+   * download arrived is something only he can say. Starting empty is not a way
+   * to lose a log.
+   */
+  async startEmpty({ sawTheFile = false } = {}) {
+    const { question } = state;
+    const stored = await question?.stored;
+    if (stored && !stored.ok && !sawTheFile) {
+      const file = await buildBackup(question.snapshot, { now: new Date(), appVersion: state.buildVersion });
+      handOver(file);
+      return { file: file.name };
+    }
+    let isBack = false;
+    await changeEverything(async () => {
+      // Another page of Bulk can have put the log back meanwhile. Then this page
+      // said "Bulk is empty now" over his whole log.
+      isBack = !isEmptyLog(await countLog());
+      if (!isBack) {
+        await markStartedFresh();
+        // After the line above, which fails on a full phone. The question is then
+        // still there, and so is the copy that it is about.
+        await keepCopy(copyStorage());
+        lastTaken = null;
+      }
+      ask(null);
+      await adoptStoredState();
+    });
+    readAboutCopies();
+    render();
+    return { isBack, waits: state.copies.kept };
+  },
+
+  /** The older copy as a file, before it is deleted. It may be the only place where those workouts are. */
+  async saveOlderCopy() {
+    refuseInDemo();
+    const copy = readCopy(copyStorage(), 'kept');
+    if (!copy.ok) throw new Told(copy.message);
+    const file = await buildBackup(copy.snapshot, { now: new Date(), appVersion: state.buildVersion });
+    const name = file.name.replace('backup', 'older-copy');
+    handOver({ ...file, name });
+    return name;
+  },
+
+  /**
+   * "Delete that copy", the other answer about the older copy. Only after he has
+   * seen it as a file: nothing but emptying the bin destroys anything in this app.
+   */
+  async deleteOlderCopy() {
+    refuseInDemo();
+    await dropCopy(copyStorage(), 'kept');
+    state.pendingImport = null;
+    copySoon();
+    readAboutCopies();
+    render();
+  },
+
+  /**
+   * Ask the browser again to keep the log. Its answer can change: when he put a
+   * star on Bulk's address in Chrome, the next question is answered with yes.
+   */
+  async protectStorage() {
+    state.storage = { ...state.storage, ...(await requestPersistentStorage()) };
+    // After the two steps he comes back to this page. It asks again by itself.
+    state.askToProtectAgain = !state.storage.persisted;
+    paintBackups();
+    return state.storage.persisted;
+  },
+
+  /** "Not now" on that line. It is back in a week. */
+  async putProtectAway() {
+    await storeSettings({ protectPutAwayAtISO: nowISO() });
+    render();
+  },
+
+  /** "Save a file". He asked for this one, so what goes wrong is reported like any other tap. */
+  async saveBackupFile() {
+    refuseInDemo();
+    const file = await makeBackupFile().catch((error) => {
+      if (error instanceof Told) throw error;
+      throw new Told('The file could not be made. Your log is fine. Try "Send a copy" instead.', { cause: error });
+    });
+    render();
+    return file;
+  },
+
+  async setFileAfterWorkout(on) {
+    await storeSettings({ backupAfterWorkout: on });
+    render();
+  },
+
+  /**
+   * Hand a copy to another app, so that the log is not only on this phone.
+   *
+   * "Sent" is all that is known: the other app does not say what it did with
+   * the file. Where no app can be asked, the copy is downloaded instead, and
+   * then it has not left the phone and is not counted as sent.
+   */
+  async sendCopy() {
+    refuseInDemo();
+    const copy = buildSendCopy(await takeSnapshot(), { now: new Date(), appVersion: state.buildVersion });
+    const files = typeof File === 'function' ? [new File([copy.text], copy.name, { type: copy.type })] : [];
+    if (copy.restorable && files.length && navigator.canShare?.({ files })) {
+      try {
+        await navigator.share({ files });
+        await storeSettings(copy.stamp);
+        render();
+        return { sent: true };
+      } catch (error) {
+        // He closed the list of apps, or tapped twice. Neither is an error.
+        if (['AbortError', 'InvalidStateError'].includes(error?.name)) return { cancelled: true };
+        console.warn(error);
+      }
+    }
+    handOver(copy);
+    return { sent: false, name: copy.name };
   },
 
   /** Read a backup and compare its contents with what is stored. Writes nothing. */
   async verifyBackup(file) {
     const bytes = new Uint8Array(await file.arrayBuffer());
     const parsed = parseImport(bytes);
-    const live = await snapshot(state.db);
+    // Compared with what a backup has in it, or every one would be called wrong.
+    const live = withoutStraySets(await snapshot(state.db));
     return verifyAgainst(parsed, live);
   },
 
@@ -1873,11 +2853,16 @@ const ctx = {
    * behind it. Erase means a fresh install now, for both plans.
    */
   async eraseEverything() {
-    await withTransaction(state.db, [...ALL_STORES], 'readwrite', async (handles) => {
-      for (const handle of [].concat(handles)) await request(handle.clear());
+    return changeEverything(async () => {
+      await withTransaction(state.db, [...ALL_STORES], 'readwrite', emptyOnPurpose);
+      // Both copies too, or the next start would offer to bring back what he
+      // erased. After the commit: an erase that failed must not cost him those.
+      lastTaken = null;
+      await dropCopy(copyStorage(), 'both');
+      train.resetSessionState(state);
+      await adoptStoredState();
+      readAboutCopies();
     });
-    train.resetSessionState(state);
-    await adoptStoredState();
   },
 
   showExercise(id) {
@@ -2309,7 +3294,9 @@ const globalActions = {
       return;
     }
     const registration = await navigator.serviceWorker?.getRegistration();
-    registration?.waiting?.postMessage('apply-update');
+    if (registration?.waiting) registration.waiting.postMessage('apply-update');
+    // It took over already, while his log was gone and no page was reloaded.
+    else if (navigator.serviceWorker?.controller) location.reload();
   },
 
   async 'advance-cycle'(ctx) {
@@ -2521,7 +3508,7 @@ const changeHandlers = {
   },
 };
 
-/** Hand a file to the browser. The only thing in the app that leaves the device. */
+/** Hand a file to the browser. Only this and `sendCopy` let anything leave the app. */
 function downloadBytes(data, filename, type) {
   const blob = new Blob([data], { type });
   const url = URL.createObjectURL(blob);
@@ -2531,10 +3518,25 @@ function downloadBytes(data, filename, type) {
   document.body.appendChild(link);
   link.click();
   link.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  // Long enough for a phone that asks first where the file should go.
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
 }
 
-function showFailure(error) {
+/*
+ * What to do when Chrome does not open the log. It gives no reason, and a phone
+ * without room is the likely one. In this order: closed and opened again on a
+ * full phone, Chrome can lose the second copy as well.
+ */
+const ROOM_FIRST = 'If your phone is full, first delete some videos or photos. Then close Bulk completely and open it again.';
+
+/** Is there no room left on the phone? Chrome has more than one way to say so. */
+const isFull = (error) => error?.name === 'QuotaExceededError' || /quota|full disk|no.?space/i.test(error?.message ?? '');
+
+/**
+ * `asked` is the question that was on screen when he tapped. One that has come
+ * up since says why the tap failed: the log had been deleted under the page.
+ */
+async function showFailure(error, { asked = state.question } = {}) {
   // Not a failure: a write that needs an answer first. Nothing was saved.
   if (error instanceof train.NeedsAnswer) {
     train.askQuestion(state, error.question);
@@ -2558,9 +3560,50 @@ function showFailure(error) {
   }
 
   console.error(error);
-  openSheet(`<div class="ttl">That did not save</div>
-    <p style="text-align:center;margin:14px 0 4px;font-size:14px;color:var(--ink)">${escape(error.message || String(error))}</p>
-    <p style="text-align:center;font-size:13px">Nothing else has been changed. If this keeps happening, export your data from Log → Backups before carrying on.</p>
+  await logIsHere();
+  if (state.question && state.question !== asked) {
+    // Not one more error on top of it. The page he is looking at says it.
+    state.question.lostTap = true;
+    render();
+    return;
+  }
+
+  const { question } = state;
+  // Nothing looks at the database behind the question. Why it refused is only
+  // said when it is opened again.
+  if (question) {
+    await countLog().then(
+      () => (notOpened = null),
+      (reason) => (notOpened = reason)
+    );
+  }
+  let title = error instanceof Told ? 'That did not work' : 'That did not save';
+  let message = error?.message || String(error);
+  // While his log is gone there are no screens behind the question to send him to.
+  let advice = error instanceof Told ? '' : question
+    ? 'Nothing has been changed.'
+    : 'Nothing else has been changed. If this keeps happening, export your data from Log → Backups before carrying on.';
+  if (isFull(error) || isFull(notOpened)) {
+    // The lack of room that deletes a log also keeps it from being put back, and
+    // the browser's words for it do not say what to do. When Chrome starts with
+    // no room at all it can lose the second copy too, so first the room.
+    title = 'Your phone is full';
+    message = `${question ? '' : 'That was not saved. '}Delete some videos or photos, then try again.`;
+    const isGone = question?.snapshot || notOpened;
+    advice = `${isGone ? 'Do not close Bulk before that.' : ''}${
+      !question?.snapshot ? '' : question.inMemoryOnly ? ' Only this open page still has your log.' : ' The copy of your log is still here.'
+    }`;
+  } else if (['InvalidStateError', 'AbortError'].includes(error?.name)) {
+    // The browser's own words for a closed connection, before a save or in the
+    // middle of it. It has been opened again if that was possible.
+    message = await countAll(state.db).then(
+      () => 'Bulk lost the connection to your log for a moment. It is back. Please do that again.',
+      () => `Bulk cannot reach your log. ${ROOM_FIRST}`
+    );
+  }
+  openSheet(`<div class="ttl">${title}</div>
+    <p style="text-align:center;margin:14px 0 4px;font-size:14px;color:var(--ink)">${escape(message)}</p>
+    ${advice ? `<p style="text-align:center;font-size:13px">${advice}</p>` : ''}
     <button class="big mt" data-act="sheet-close">Close</button>`);
 }
 
@@ -2571,6 +3614,7 @@ function wireEvents() {
     const act = el.dataset.act;
     const handler =
       globalActions[act] ||
+      backups.actions[act] ||
       train.actions[act] ||
       body.actions[act] ||
       progress.actions[act] ||
@@ -2582,10 +3626,12 @@ function wireEvents() {
 
     // A write that fails has to say so. Silently doing nothing is the one
     // outcome that would let a session go unrecorded without anyone noticing.
+    const asked = state.question;
+    const failed = (error) => showFailure(error, { asked });
     try {
-      Promise.resolve(handler(ctx, el.dataset, event)).catch(showFailure);
+      Promise.resolve(handler(ctx, el.dataset, event)).catch(failed);
     } catch (error) {
-      showFailure(error);
+      failed(error);
     }
   });
 
@@ -2617,9 +3663,11 @@ function wireEvents() {
    */
   document.addEventListener('input', (event) => {
     const el = event.target;
+    const asked = state.question;
+    const failed = (error) => showFailure(error, { asked });
     if (el.dataset.bind) {
       state.draft[el.dataset.bind] = el.value;
-      Promise.resolve(persistDraft()).catch(showFailure);
+      Promise.resolve(persistDraft()).catch(failed);
       return;
     }
     if (el.dataset.bodyField) {
@@ -2635,13 +3683,15 @@ function wireEvents() {
       // the modules.
       const handler =
         train.inputs[input] || plan.inputs[input] || body.inputs[input] || calculator.inputs[input];
-      Promise.resolve(handler?.(ctx, el.value)).catch(showFailure);
+      Promise.resolve(handler?.(ctx, el.value)).catch(failed);
     }
   });
 
   document.addEventListener('change', (event) => {
+    const asked = state.question;
+    const failed = (error) => showFailure(error, { asked });
     const name = event.target.dataset.actChange;
-    if (name) Promise.resolve(changeHandlers[name]?.(event.target.value)).catch(showFailure);
+    if (name) Promise.resolve(changeHandlers[name]?.(event.target.value)).catch(failed);
 
     const fileAction = event.target.dataset.actFile;
     if (fileAction && event.target.files?.length) {
@@ -2650,7 +3700,7 @@ function wireEvents() {
       // chosen photos used to vanish without a word.
       const handler = body.files[fileAction] || settings.files[fileAction];
       const argument = event.target.multiple ? event.target.files : event.target.files[0];
-      Promise.resolve(handler?.(ctx, argument)).catch(showFailure);
+      Promise.resolve(handler?.(ctx, argument)).catch(failed);
       event.target.value = '';
     }
   });
@@ -2689,6 +3739,14 @@ async function adoptStoredState() {
     customExercises: Array.isArray(settings.customExercises) ? settings.customExercises : [],
     lengthUnit: settings.lengthUnit,
     lastBackupISO: settings.lastBackupISO ?? null,
+    // The moment of the last complete file and of the last copy sent. The date
+    // above cannot tell a workout before the file from one after it.
+    lastBackupAtISO: settings.lastBackupAtISO ?? null,
+    lastSentAtISO: settings.lastSentAtISO ?? null,
+    protectPutAwayAtISO: settings.protectPutAwayAtISO ?? null,
+    // On, unless he switched it off.
+    backupAfterWorkout: settings.backupAfterWorkout !== false,
+    startedFreshISO: settings.startedFreshISO ?? null,
   };
 
   /*
@@ -2721,6 +3779,10 @@ async function adoptStoredState() {
   state.trainSessionId = null;
   state.exOpen = new Set(['0']);
 
+  // The pictures are remembered by the id of their record, and those ids can
+  // belong to other photos now.
+  releaseAllImageUrls();
+
   await loadEverything();
   resetBodyDraft();
   await restoreActiveSession();
@@ -2729,6 +3791,20 @@ async function adoptStoredState() {
   buildHistory();
 
   state.integrity = await checkIntegrity(state.db);
+}
+
+/**
+ * Another tab of the same app is a data-loss shape: two drafts, two ideas of
+ * the active session, and the second write silently wins. The newest tab keeps
+ * the pen; this one steps back and says so rather than fighting it.
+ */
+function claimTab() {
+  state.tabLock = claimSingleTab({
+    onLost() {
+      state.readOnly = true;
+      render();
+    },
+  });
 }
 
 async function boot() {
@@ -2794,20 +3870,18 @@ async function boot() {
     );
   } else {
     allowWrites();
-    state.db = await openDatabase();
+    state.db = await openLog().catch((error) => {
+      throw new Told(`Chrome could not open your log. ${ROOM_FIRST}`, { cause: error });
+    });
   }
 
   await adoptStoredState();
+  if (!state.demo) {
+    readAboutCopies();
+    ask(questionForEmptyLog());
+  }
 
-  // Another tab of the same app is a data-loss shape: two drafts, two ideas of
-  // the active session, and the second write silently wins. The newest tab
-  // keeps the pen; this one steps back and says so rather than fighting it.
-  state.tabLock = claimSingleTab({
-    onLost() {
-      state.readOnly = true;
-      render();
-    },
-  });
+  claimTab();
   window.addEventListener('pagehide', () => state.tabLock?.release());
 
   wireEvents();
@@ -2816,13 +3890,19 @@ async function boot() {
   wireSessionClock();
   wireDayRollover();
   wireTimerDrag();
+  if (!state.demo) wireSecondCopy();
   render();
   askIfStale();
 
   // Asked for after the first render, so the prompt never delays the screen.
-  state.storage = { ...(await requestPersistentStorage()), ...(await storageEstimate()) };
+  // What it says about protection is said last: `supported` in the estimate is
+  // about the estimate. A browser that will not say how much is used is no
+  // reason to replace a running app with "Could not start".
+  const used = await storageEstimate().catch(() => ({ usage: null, quota: null }));
+  state.storage = { ...used, ...(await requestPersistentStorage()) };
   registerServiceWorker();
   if (state.tab === 'set') render();
+  else paintBackups();
 }
 
 /**
@@ -2845,14 +3925,41 @@ function registerServiceWorker() {
   const forced = new URLSearchParams(location.search).get('sw') === '1';
   if (LOCAL_HOSTS.has(location.hostname) && !forced) return;
 
-  // One reload, ever. Without the guard a controller change during startup can
-  // put the app in a reload loop, which on a phone looks exactly like a crash.
+  /*
+   * A reload only when one build takes the place of another.
+   *
+   * Chrome's clean-up deletes this worker together with the log, and that is a
+   * change of controller too. The reload it caused threw away the one page that
+   * still had the last sets in memory, and without a signal it ended on Chrome's
+   * own error page. The first worker on a new phone is no reason either: it holds
+   * the very files this page came from. And no reload while his log is gone.
+   *
+   * Once, ever. Without the guard a controller change during startup can put the
+   * app in a reload loop, which on a phone looks exactly like a crash.
+   */
+  const workers = navigator.serviceWorker;
+  let controlled = !!workers.controller;
   let reloading = false;
-  navigator.serviceWorker.addEventListener('controllerchange', () => {
-    if (reloading) return;
-    reloading = true;
-    location.reload();
+  workers.addEventListener('controllerchange', () => {
+    const replaced = controlled && !!workers.controller;
+    controlled = !!workers.controller;
+    // Deleted. Put back, or the next start needs a signal.
+    if (!controlled) workers.register('./sw.js').catch(() => {});
+    else if (!replaced) {
+      if (!state.buildVersion) workers.controller.postMessage('version');
+    } else if (!reloading && !state.question) {
+      reloading = true;
+      location.reload();
+    }
   });
+
+  // The one try above can fall into a gym with a bad signal. Tried again when the
+  // signal is back and each time he comes back to the app, until it is there.
+  const putBack = () => {
+    if (!workers.controller && !document.hidden) workers.register('./sw.js').catch(() => {});
+  };
+  window.addEventListener('online', putBack);
+  document.addEventListener('visibilitychange', putBack);
 
   navigator.serviceWorker
     .register('./sw.js')
@@ -2909,8 +4016,24 @@ function registerServiceWorker() {
 }
 
 boot().catch((error) => {
+  // A log that cannot be opened again must not take the second copy with it.
+  const copy = state.demo ? null : readCopy(copyStorage());
+  const saysWhatToDo = error instanceof Told;
   document.getElementById('view').innerHTML = `<div class="card"><h3 style="margin-top:0">Could not start</h3>
     <p>${escape(error.message)}</p>
-    <p class="hint">Your data has not been touched. Reload to try again.</p></div>`;
+    ${saysWhatToDo ? '' : '<p class="hint">Your data has not been touched. Reload to try again.</p>'}${
+      copy?.ok
+        ? `<p class="hint">Bulk also has a second copy of your log: ${escape(whatIsIn(copy))}, last saved ${escape(
+            spokenTime(copy.atISO, new Date())
+          )}. ${saysWhatToDo ? 'To be safe, save it as a file before you close Bulk.' : 'If reloading does not help, save it as a file.'}</p>
+          <button class="big ghost mt" id="rescue-copy">Save the second copy as a file</button>
+          <p class="hint" id="rescue-note" style="overflow-wrap:anywhere"></p>`
+        : ''
+    }</div>`;
+  document.getElementById('rescue-copy')?.addEventListener('click', () => {
+    const file = buildSendCopy(copy.snapshot, { now: new Date(), appVersion: state.buildVersion });
+    downloadBytes(file.text, file.name, file.type);
+    document.getElementById('rescue-note').textContent = `The file was made. Look for it in your downloads: ${file.name}`;
+  });
   throw error;
 });

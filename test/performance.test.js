@@ -19,6 +19,7 @@ import {
   bestPerCycle,
   trend,
   rollingMean,
+  bodyweightOn,
 } from '../js/analytics.js';
 import { rollUpFromSets, plannedVsCompleted } from '../js/volume.js';
 import { resolveSession, toDisplaySession } from '../js/plan.js';
@@ -143,4 +144,29 @@ test('resolving all 33 rotations of all six sessions stays under a second', () =
     assert.ok(slots > 1500, `every rotation really resolved, got ${slots} slots`);
     return slots;
   });
+});
+
+test('a year on the scale does not make every set slower to save', () => {
+  // The Train screen asks for his bodyweight once for every row, and each answer
+  // compared every weigh-in with every other one. With ten times his log one tap
+  // took six to ten seconds. Counted, not timed: a clock says something about
+  // the computer that runs this.
+  let read = 0;
+  const daily = Array.from({ length: 400 }, (_, i) => ({
+    dateISO: new Date(Date.UTC(2025, 0, 1) + i * 86400000).toISOString().slice(0, 10),
+    get bodyweight() {
+      read += 1;
+      return 80 + (i % 7) / 10;
+    },
+  }));
+  const first = bodyweightOn(daily, '2025-06-01');
+  const once = read;
+  for (let row = 0; row < 40; row++) assert.equal(bodyweightOn(daily, '2025-06-01'), first);
+  assert.equal(read, once, 'worked out again for every row on the screen');
+
+  // One more weigh-in is a new answer, in a new list and in the same one.
+  const heavier = { dateISO: '2025-06-01', bodyweight: 83 };
+  assert.ok(bodyweightOn([...daily, heavier], '2025-06-01') > first);
+  daily.push(heavier);
+  assert.ok(bodyweightOn(daily, '2025-06-01') > first, 'the old answer for a list that has grown');
 });

@@ -176,6 +176,38 @@ Three things worth knowing about a rollback:
   on the public repo. That is why the two commits above matter, and why they
   are both pushed.
 
+### Going back from v2.30.0
+
+Tried in Chromium with invented data: v2.30.0 for two workouts, then an older
+version, then forward again. Not one row was different after either step.
+
+What the older versions cannot do is read the new backup files:
+
+| | the `.zip` | the `.txt` from "Send a copy" |
+|---|---|---|
+| v2.28.0 | no | no |
+| v2.29.0 | no | yes |
+| v2.29.0 with the new `js/export.js` | yes | yes |
+
+So never publish v2.28.0 again. Publish v2.29.0 with that one new file and a
+version number that was not used before:
+
+```bash
+git checkout -b back-to-v2.29 dbe95b0
+git checkout <branch or commit with v2.30.0> -- js/export.js
+# sw.js: VERSION = 'v2.30.1'
+npm test                                                    # 857, 0 failing
+npm run publish -- https://github.com/FranVuckovic/bulk.git
+```
+
+An older version does not know the second copy. When Chrome deletes the log under
+it, the app opens empty again. The copy stays as it was, and v2.30.0 or newer
+offers it.
+
+And v2.29.0 writes a backup that has a date range over the records with the same
+numbers. After a loss those are other workouts, and they are gone. So bring no
+older export in there: only a complete file, and only into an empty app.
+
 ---
 
 ## Reverting only part of it

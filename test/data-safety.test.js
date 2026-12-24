@@ -246,11 +246,9 @@ test('H2: the JSON safety copy taken before an import or erase can itself be res
 });
 
 test('H2: the restore pickers accept the JSON backups the app hands out', () => {
-  for (const path of ['../js/ui/settings.js', '../js/ui/history.js']) {
-    const inputs = source(path).match(/<input type="file" id="(import|verify)-file"[^>]*>/g) || [];
-    assert.ok(inputs.length, `${path} has its pickers`);
-    for (const input of inputs) assert.match(input, /\.json/, `${path}: ${input}`);
-  }
+  const inputs = source('../index.html').match(/<input type="file" id="(import|verify)-file"[^>]*>/g) || [];
+  assert.equal(inputs.length, 2);
+  for (const input of inputs) assert.match(input, /\.json/, input);
 });
 
 test('H2: the export sheet defaults to the earliest record of any kind, not the first session', () => {
@@ -264,6 +262,13 @@ test('H2: the export sheet defaults to the earliest record of any kind, not the 
   };
   assert.equal(exportRangeDefaults(state).from, '2026-06-30');
   assert.equal(exportRangeDefaults({ ...state, daily: [], media: [], measurements: [] }).from, '2026-08-18');
+});
+
+test('an export with nothing changed on the sheet is complete, also when the oldest entry is in the bin', () => {
+  // A backup has the bin in it. With the first day of what is alive, the sheet
+  // built "a part of your log, not a complete backup", and he could not see why.
+  const state = { todayISO: '2027-09-30', logs: [{ dateISO: '2027-08-18' }], deleted: [{ store: 'daily', id: 4, row: { dateISO: '2027-07-01' } }] };
+  assert.equal(exportRangeDefaults(state).from, '2027-07-01');
 });
 
 /* ── L4 / UI-12: the export "To" date ───────────────────────────────── */
@@ -584,9 +589,9 @@ async function newerThanBackup() {
   return { db, backup };
 }
 
-/** His real zip's shape: written before archives said what their range left out. */
+/** The shape of a zip from before archives said what their range left out. */
 const legacyRanged = (backup) => ({
-  format: 4, range: { from: '2026-08-19', to: '2026-11-17' },
+  format: 4, range: { from: '2026-08-01', to: '2026-10-31' },
   included: { sets: true, daily: true, measurements: true, niggles: true, media: true, maxes: true, plan: true },
   data: backup.data,
 });
@@ -648,6 +653,22 @@ test('N2: a new ranged export that left rows out, or an unticked category, is pa
   const unticked = validateImport({ included: { daily: false }, data: Object.fromEntries(ALL_STORES.map((s) => [s, []])) });
   assert.equal(unticked.complete, false);
   assert.match(unticked.partialBecause.join(' '), /leaves out daily/);
+});
+
+test('an older export is not called incomplete, because it does not say if it is', async () => {
+  // "This is not a complete backup: it was cut to 2026-08-01 to 2026-10-31 by an
+  // older version that did not record whether that left anything out." That could
+  // be a file with everything in it, and the only one after a loss.
+  const { addSheet } = await import('../js/ui/backups.js');
+  const { backup } = await newerThanBackup();
+  const words = (parsed) => {
+    const report = validateImport(parsed, { current: {} });
+    return addSheet({ pendingImport: { report, name: 'a.zip', adds: null, isEmptyHere: true } }).replace(/<[^>]+>/g, '').replace(/\s+/g, ' ');
+  };
+  assert.match(words(legacyRanged(backup)), /This may not be a complete backup: it has the days from 1 Aug 2026 to 31 Oct 2026\./);
+  assert.match(words({ ...legacyRanged(backup), partial: ['daily'] }), /This is not a complete backup: its date range \(from 1 Aug 2026 to 31 Oct 2026\) left out/);
+  assert.match(words({ ...legacyRanged(backup), included: { daily: false } }), /This is not a complete backup: it leaves out daily; it has the days/);
+  assert.doesNotMatch(words(backup), /complete backup/);
 });
 
 test('N2: the import preview states the policy it will apply', async () => {

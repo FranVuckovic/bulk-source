@@ -12,9 +12,10 @@
 
 import { ALL_STORES, FORMAT_VERSION } from './db.js';
 import { DEFAULT_PLAN_ID, cycleSettingKeys } from './plans.js';
+import { formatLong } from './dates.js';
 
 /* ═══════════════════════════════════════════════════════════════════════
-   A store-only zip
+   The zip
    ═══════════════════════════════════════════════════════════════════════ */
 
 const CRC_TABLE = (() => {
@@ -45,6 +46,12 @@ const utf8 = (text) => new TextEncoder().encode(text);
 /**
  * Build a zip from [{ name, data }] where data is a Uint8Array. Stored, not
  * deflated — the CSVs are small and a compressor is another thing to get wrong.
+ *
+ * An entry can bring `packed`, the same data already run through `deflateRaw`,
+ * and is then written compressed. The file saved after every workout does:
+ * it is written several times a week to a phone that is short of space, and
+ * short of space is how the log was lost. The checksum is always of the
+ * unpacked data, so a wrong unpacking is refused whichever way it was written.
  */
 export function makeZip(files, { date = new Date() } = {}) {
   const { time, day } = dosStamp(date);
@@ -56,38 +63,40 @@ export function makeZip(files, { date = new Date() } = {}) {
     const nameBytes = utf8(file.name);
     const crc = crc32(file.data);
     const size = file.data.length;
+    const method = file.packed ? 8 : 0;
+    const body = file.packed || file.data;
 
     const local = new DataView(new ArrayBuffer(30));
     local.setUint32(0, 0x04034b50, true); // local file header
     local.setUint16(4, 20, true); // version needed
     local.setUint16(6, 0x0800, true); // UTF-8 names
-    local.setUint16(8, 0, true); // stored
+    local.setUint16(8, method, true); // 0 stored, 8 deflated
     local.setUint16(10, time, true);
     local.setUint16(12, day, true);
     local.setUint32(14, crc, true);
-    local.setUint32(18, size, true);
-    local.setUint32(22, size, true);
+    local.setUint32(18, body.length, true); // in the file
+    local.setUint32(22, size, true); // unpacked
     local.setUint16(26, nameBytes.length, true);
     local.setUint16(28, 0, true);
 
-    chunks.push(new Uint8Array(local.buffer), nameBytes, file.data);
+    chunks.push(new Uint8Array(local.buffer), nameBytes, body);
 
     const entry = new DataView(new ArrayBuffer(46));
     entry.setUint32(0, 0x02014b50, true); // central directory header
     entry.setUint16(4, 20, true);
     entry.setUint16(6, 20, true);
     entry.setUint16(8, 0x0800, true);
-    entry.setUint16(10, 0, true);
+    entry.setUint16(10, method, true);
     entry.setUint16(12, time, true);
     entry.setUint16(14, day, true);
     entry.setUint32(16, crc, true);
-    entry.setUint32(20, size, true);
+    entry.setUint32(20, body.length, true);
     entry.setUint32(24, size, true);
     entry.setUint16(28, nameBytes.length, true);
     entry.setUint32(42, offset, true);
     central.push(new Uint8Array(entry.buffer), nameBytes);
 
-    offset += 30 + nameBytes.length + size;
+    offset += 30 + nameBytes.length + body.length;
   }
 
   const centralSize = central.reduce((sum, part) => sum + part.length, 0);
@@ -109,8 +118,184 @@ export function makeZip(files, { date = new Date() } = {}) {
   return out;
 }
 
+/** Years of training take under a second. After this the browser is not going to answer. */
+const PACKING_TAKES_AT_MOST = 20000;
+
 /**
- * Read a stored zip back into { name → Uint8Array }, verifying each entry.
+ * Compress, with what the browser has. `null` when it cannot, and the caller
+ * then writes the bytes as they are: a bigger backup is still a backup.
+ *
+ * Backups wait for each other, so one that is never done would be the last one
+ * this page makes, and nothing would say so.
+ */
+export async function deflateRaw(bytes, { CompressionStream = globalThis.CompressionStream } = {}) {
+  let timer;
+  try {
+    const packing = new Blob([bytes]).stream().pipeThrough(new CompressionStream('deflate-raw'));
+    const tooLong = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('The browser does not answer')), PACKING_TAKES_AT_MOST);
+    });
+    return new Uint8Array(await Promise.race([new Response(packing).arrayBuffer(), tooLong]));
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/*
+ * Undoing it is written out by hand (RFC 1951), and is synchronous on purpose.
+ *
+ * The browser has DecompressionStream, but it only answers later. `readZip`,
+ * `parseImport` and everything that calls them would have to wait for it, and
+ * a caller that forgot one `await` would hold a promise where it expects a
+ * backup — which `importPolicy` reads as an archive with nothing in it. It
+ * would also tie reading a backup to whichever browser is at hand on the day
+ * the phone is lost. This needs nothing but the bytes, and takes a few
+ * milliseconds for years of training.
+ *
+ * A mistake here cannot pass as data: the length is known beforehand, and both
+ * callers check the checksum of what comes out.
+ */
+const LENGTHS = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+const LENGTH_BITS = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+const DISTANCES = [
+  1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145,
+  8193, 12289, 16385, 24577,
+];
+const DISTANCE_BITS = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+const CODE_LENGTH_ORDER = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+
+/** A Huffman code from the length of each symbol's code, which is all deflate stores of it. */
+function codeFrom(lengths) {
+  const count = new Uint16Array(16);
+  for (const length of lengths) if (length) count[length] += 1;
+  const next = new Uint16Array(17);
+  for (let length = 1; length <= 15; length++) next[length + 1] = next[length] + count[length];
+  const symbols = new Uint16Array(lengths.length);
+  lengths.forEach((length, symbol) => {
+    if (length) symbols[next[length]++] = symbol;
+  });
+  return { count, symbols };
+}
+
+const FIXED_CODES = [
+  codeFrom([...Array(144).fill(8), ...Array(112).fill(9), ...Array(24).fill(7), ...Array(8).fill(8)]),
+  codeFrom(Array(30).fill(5)),
+];
+
+/** Unpack deflated bytes that hold exactly `size` bytes. Throws on anything else. */
+export function inflateRaw(bytes, size) {
+  const refuse = () => {
+    throw new Error('the compressed data is damaged');
+  };
+  // Deflate cannot shrink anything below 1/1032. A damaged header can claim
+  // four gigabytes, and asking for that much memory fails in stranger ways.
+  if (!(size >= 0 && size <= bytes.length * 1032)) refuse();
+
+  const out = new Uint8Array(size);
+  let end = 0;
+  let at = 0;
+  let hold = 0;
+  let held = 0;
+
+  const bits = (need) => {
+    while (held < need) {
+      if (at >= bytes.length) refuse();
+      hold |= bytes[at++] << held;
+      held += 8;
+    }
+    const value = hold & ((1 << need) - 1);
+    hold >>>= need;
+    held -= need;
+    return value;
+  };
+
+  const symbolIn = ({ count, symbols }) => {
+    let code = 0;
+    let first = 0;
+    let index = 0;
+    for (let length = 1; length <= 15; length++) {
+      code |= bits(1);
+      if (code - first < count[length]) return symbols[index + code - first];
+      index += count[length];
+      first = (first + count[length]) << 1;
+      code <<= 1;
+    }
+    return refuse();
+  };
+
+  const codesInBlock = () => {
+    const literals = bits(5) + 257;
+    const distances = bits(5) + 1;
+    const given = bits(4) + 4;
+    const forLengths = new Uint8Array(19);
+    for (let i = 0; i < given; i++) forLengths[CODE_LENGTH_ORDER[i]] = bits(3);
+    const lengthCode = codeFrom(forLengths);
+
+    const lengths = new Uint8Array(literals + distances);
+    for (let i = 0; i < lengths.length; ) {
+      const symbol = symbolIn(lengthCode);
+      if (symbol < 16) {
+        lengths[i++] = symbol;
+        continue;
+      }
+      if (symbol === 16 && !i) refuse();
+      const value = symbol === 16 ? lengths[i - 1] : 0;
+      const times = symbol === 16 ? 3 + bits(2) : symbol === 17 ? 3 + bits(3) : 11 + bits(7);
+      if (i + times > lengths.length) refuse();
+      lengths.fill(value, i, i + times);
+      i += times;
+    }
+    return [codeFrom(lengths.subarray(0, literals)), codeFrom(lengths.subarray(literals))];
+  };
+
+  for (let last = 0; !last; ) {
+    last = bits(1);
+    const kind = bits(2);
+    if (kind === 3) refuse();
+
+    if (kind === 0) {
+      // Not compressed. It starts at the next whole byte, and its length is
+      // written twice, the second time inverted.
+      hold = 0;
+      held = 0;
+      const length = bits(16);
+      if (bits(16) !== (length ^ 0xffff) || at + length > bytes.length || end + length > size) refuse();
+      out.set(bytes.subarray(at, at + length), end);
+      at += length;
+      end += length;
+      continue;
+    }
+
+    const [literalCode, distanceCode] = kind === 1 ? FIXED_CODES : codesInBlock();
+    for (;;) {
+      const symbol = symbolIn(literalCode);
+      if (symbol === 256) break;
+      if (symbol < 256) {
+        if (end >= size) refuse();
+        out[end++] = symbol;
+        continue;
+      }
+      if (symbol > 285) refuse();
+      const length = LENGTHS[symbol - 257] + bits(LENGTH_BITS[symbol - 257]);
+      const far = symbolIn(distanceCode);
+      if (far > 29) refuse();
+      const distance = DISTANCES[far] + bits(DISTANCE_BITS[far]);
+      if (distance > end || end + length > size) refuse();
+      // Byte by byte: a run can reach into the bytes it is itself writing.
+      for (const stop = end + length; end < stop; end++) out[end] = out[end - distance];
+    }
+  }
+  if (end !== size) refuse();
+  return out;
+}
+
+/** The zip is broken. Which part of it, and how, is for whoever looks into it: see `parseImport`. */
+const damage = (what) => Object.assign(new Error(what), { isDamage: true });
+
+/**
+ * Read a zip back into { name → Uint8Array }, verifying each entry.
  *
  * The CRC in the local header is checked against the bytes actually read. A
  * truncated or altered archive fails here rather than restoring silently
@@ -122,25 +307,40 @@ export function readZip(bytes, { verify = true } = {}) {
   let cursor = 0;
 
   while (cursor + 4 <= bytes.length && view.getUint32(cursor, true) === 0x04034b50) {
+    if (cursor + 30 > bytes.length) throw new Error('That zip is cut off. It was not downloaded or copied completely.');
+    const flags = view.getUint16(cursor + 6, true);
     const method = view.getUint16(cursor + 8, true);
-    const size = view.getUint32(cursor + 18, true);
+    const stored = view.getUint32(cursor + 18, true);
+    const size = view.getUint32(cursor + 22, true);
     const nameLength = view.getUint16(cursor + 26, true);
     const extraLength = view.getUint16(cursor + 28, true);
     const nameStart = cursor + 30;
     const name = new TextDecoder().decode(bytes.subarray(nameStart, nameStart + nameLength));
     const dataStart = nameStart + nameLength + extraLength;
 
-    if (method !== 0) throw new Error(`${name} is compressed; this reader only handles stored entries`);
-    if (dataStart + size > bytes.length) throw new Error(`${name} runs past the end of the archive`);
+    // Bit 3: the sizes come after the data, so this header says zero. Reading
+    // on would find an empty file and call it intact. Bulk never writes it; a
+    // zip packed again on a computer can have it.
+    if (flags & 8 || (method !== 0 && method !== 8)) {
+      throw new Error('Another program packed that zip, in a way Bulk cannot read. Unpack it and choose the file data.json instead.');
+    }
+    if (dataStart + stored > bytes.length) throw damage(`${name} runs past the end of the archive`);
 
-    const content = bytes.slice(dataStart, dataStart + size);
+    let content = bytes.slice(dataStart, dataStart + stored);
+    if (method === 8) {
+      try {
+        content = inflateRaw(content, size);
+      } catch {
+        throw damage(`${name} is corrupted — it cannot be unpacked`);
+      }
+    }
     if (verify) {
       const declared = view.getUint32(cursor + 14, true);
       const actual = crc32(content);
-      if (declared !== actual) throw new Error(`${name} is corrupted — its checksum does not match`);
+      if (declared !== actual) throw damage(`${name} is corrupted — its checksum does not match`);
     }
     files[name] = content;
-    cursor = dataStart + size;
+    cursor = dataStart + stored;
   }
   return files;
 }
@@ -361,6 +561,55 @@ export function buildExport(snapshot, plan, { from = null, to = null, include = 
   return { zip: makeZip(files), meta, files: files.map((f) => f.name), photos: photoFiles.length };
 }
 
+/**
+ * The same snapshot without the pictures themselves. `photosLeftOut` on it says
+ * how many.
+ *
+ * A photo is about a quarter of a megabyte. The second copy inside the browser
+ * has room for a few megabytes in all, and a file after every workout that
+ * carried every photo again would fill the phone it is there to protect. What
+ * is known about each photo — its day, its note, its size — stays, marked
+ * `photoLeftOut`, so that a restore can tell "the picture is not in this file"
+ * from "there was never a picture". `applyImport` and `verifyAgainst` rely on
+ * the mark; anything that joins two logs has to as well, or a row without its
+ * picture replaces the row that has it.
+ *
+ * `photoFile` and `thumbFile` go too. A photo restored from a zip still carries
+ * the names it had in there, and `parseImport` refuses a backup that names a
+ * file it does not hold.
+ */
+export function withoutPhotoBytes(snapshot) {
+  if (!Array.isArray(snapshot.data.media)) return { ...snapshot, photosLeftOut: 0 };
+  let photosLeftOut = 0;
+  const media = snapshot.data.media.map((row) => {
+    const { imageBytes, thumbBytes, imageBlob, photoFile, thumbFile, ...rest } = row;
+    if (!imageBytes?.length && !imageBlob) return rest;
+    // Photos in the bin are not counted: he deleted them, so he is not told
+    // that they are missing.
+    if (!row.deletedAtISO) photosLeftOut += 1;
+    return { ...rest, photoLeftOut: true };
+  });
+  return { ...snapshot, photosLeftOut, data: { ...snapshot.data, media } };
+}
+
+/**
+ * The same snapshot without sets whose workout is not in it. `setsLeftOut` on
+ * it says how many.
+ *
+ * `validateImport` refuses a whole log because of one such set, and that would
+ * be found out on the day the backup is needed. There are two ways to get one.
+ * The database was deleted under an open page, and the set logged next landed
+ * alone in the new one. Or it came with a file from before v2.30, when
+ * `snapshot` read the stores one after the other: a workout started in between
+ * had its first set in the file and was not there itself. The app shows such a
+ * set nowhere, so without it the backup holds everything he can see.
+ */
+export function withoutStraySets(snapshot) {
+  const logs = new Set(snapshot.data.sessionLogs.map((log) => log.id));
+  const sets = snapshot.data.sets.filter((set) => logs.has(set.sessionLogId));
+  return { ...snapshot, setsLeftOut: snapshot.data.sets.length - sets.length, data: { ...snapshot.data, sets } };
+}
+
 /*
  * A Uint8Array written with JSON.stringify comes out as {"0":255,"1":216,…}.
  * That is what the plain JSON backup holds for every photo, so reading one back
@@ -382,12 +631,16 @@ function reviveBytes(value) {
  * every "Export a backup first" button. Until it could be read here, the one
  * file taken to protect against a bad restore was a file the restore refused.
  */
+const DAMAGED = 'That file is damaged, or it was not downloaded completely. Nothing could be read from it.';
+
 function parseJsonSnapshot(bytes) {
   let parsed;
   try {
     parsed = JSON.parse(new TextDecoder().decode(bytes));
   } catch {
-    throw new Error('That file is not a Bulk backup — it is neither a zip nor readable JSON.');
+    // It starts like a backup, so the likely reason is half a file: a download
+    // that stopped, or a copy that ran out of room.
+    throw new Error(DAMAGED);
   }
   if (!parsed || typeof parsed !== 'object' || !parsed.data) {
     throw new Error('That JSON file has no data in it — it was not exported by Bulk.');
@@ -402,7 +655,13 @@ function parseJsonSnapshot(bytes) {
   return parsed;
 }
 
-/** Pull the lossless payload back out of a zip, or out of a plain JSON backup. */
+/**
+ * Pull the lossless payload back out of a zip, or out of a plain JSON backup.
+ *
+ * What the file holds decides, never its name. The copy he sends off the phone
+ * is the plain JSON in a file called .txt, because Chrome on Android refuses to
+ * share a .json or a .zip.
+ */
 export function parseImport(bytes) {
   // A zip starts with "PK"; the JSON backup starts with "{" (after any
   // whitespace or a byte-order mark).
@@ -415,7 +674,16 @@ export function parseImport(bytes) {
     return parsed;
   }
 
-  const files = readZip(bytes);
+  if (bytes[0] !== 0x50 || bytes[1] !== 0x4b) {
+    throw new Error('That file is not a Bulk backup. The name of a backup starts with "bulk-".');
+  }
+
+  let files;
+  try {
+    files = readZip(bytes);
+  } catch (error) {
+    throw error.isDamage ? new Error(DAMAGED, { cause: error }) : error;
+  }
   const payload = files['data.json'];
   if (!payload) throw new Error('This zip has no data.json — it was not exported by Bulk.');
 
@@ -490,6 +758,11 @@ export async function restore(db, parsed, { put, clearStore }) {
  * cycle vanished under its own open session, the chip went back to rotation
  * 6, and the open session lost its pointer.
  *
+ * A backup that left the pictures out (`withoutPhotoBytes`) is still complete.
+ * It says of every photo that it exists, and does not hold it. So a restore
+ * keeps the picture this phone has wherever it is the same photo: "replace"
+ * must not mean that last night's automatic backup empties the gallery.
+ *
  * Either way, custom exercises are MERGED, never replaced: the backup's list
  * plus every one this database has that the backup does not. A set on an
  * exercise added since the backup otherwise came back as a raw id and dropped
@@ -527,9 +800,16 @@ export function settingsForImport(incoming, current, mode) {
   return rows;
 }
 
+/** "from 1 Mar 2027 to 30 Apr 2027", with one of the two left out when it is open. */
+const spokenRange = ({ from, to }) => [from && `from ${formatLong(from)}`, to && `to ${formatLong(to)}`].filter(Boolean).join(' ');
+
 /**
  * Whether an archive is a complete backup, and why not when it is not.
  * See THE IMPORT POLICY above.
+ *
+ * `mayBeComplete`: an export from an older version has a range, and does not say
+ * if that left anything out. Untouched, its range was every day he had. It is
+ * merged to be safe, and it is not called incomplete, because nobody knows.
  */
 export function importPolicy(parsed) {
   const data = parsed?.data || {};
@@ -546,11 +826,11 @@ export function importPolicy(parsed) {
   if (missing.length) reasons.push(`it has no ${missing.join(', ')}`);
 
   const ranged = parsed?.range?.from || parsed?.range?.to;
-  const span = ranged ? `${parsed.range.from || '…'} to ${parsed.range.to || '…'}` : null;
+  const mayBeComplete = !!ranged && !Array.isArray(parsed?.partial) && !reasons.length;
   if (Array.isArray(parsed?.partial)) {
-    if (parsed.partial.length) reasons.push(`its date range (${span || 'a range'}) left out older or newer entries`);
+    if (parsed.partial.length) reasons.push(`its date range${ranged ? ` (${spokenRange(parsed.range)})` : ''} left out older or newer entries`);
   } else if (ranged) {
-    reasons.push(`it was cut to ${span} by an older version that did not record whether that left anything out`);
+    reasons.push(`it has the days ${spokenRange(parsed.range)}`);
   }
 
   const complete = reasons.length === 0;
@@ -559,7 +839,7 @@ export function importPolicy(parsed) {
     if (!Array.isArray(data[store]) || skipped.has(store)) continue;
     modes[store] = complete ? 'replace' : 'merge';
   }
-  return { complete, reasons, modes };
+  return { complete, mayBeComplete, reasons, modes };
 }
 
 /**
@@ -609,8 +889,15 @@ const isFiniteOrNull = (value) => value == null || (typeof value === 'number' &&
  *
  * Returns what would change and everything wrong with it. Nothing here touches
  * the database.
+ *
+ * `oddNumbers` is what to do about a number nobody can lift, weigh or sleep. A
+ * file is refused for one, unless the caller says 'say'. The app does: it asks
+ * about such a number and then saves what he typed, so "75 hours of sleep" can
+ * be in his log. Refused here, it made every backup from that day on a file
+ * that could not be restored, and nothing said so. It comes in as it is, he is
+ * told, and the trends leave it out as they did before.
  */
-export function validateImport(parsed, { current = {} } = {}) {
+export function validateImport(parsed, { current = {}, oddNumbers = 'refuse' } = {}) {
   const problems = [];
   const warnings = [];
 
@@ -641,31 +928,39 @@ export function validateImport(parsed, { current = {} } = {}) {
     }
   }
 
+  // What is no record at all has been named above, and has nothing to look at.
+  const recordsIn = (store) => (Array.isArray(data[store]) ? [...data[store].entries()] : []).filter(([, row]) => row && typeof row === 'object');
+
   // Ranges, so a corrupt or hand-edited file cannot poison the maths.
-  for (const [index, set] of (data.sets || []).entries()) {
-    if (!isFiniteOrNull(set.load) || (set.load != null && set.load < 0)) problems.push(`sets[${index}] has an impossible load.`);
-    if (!isFiniteOrNull(set.reps) || (set.reps != null && (set.reps < 0 || set.reps > 200))) {
-      problems.push(`sets[${index}] has an impossible rep count.`);
-    }
-    if (set.rpe != null && (set.rpe < 1 || set.rpe > 10)) problems.push(`sets[${index}] has an RPE outside 1–10.`);
+  const odd = [];
+  for (const [index, set] of recordsIn('sets')) {
+    if (!isFiniteOrNull(set.load)) problems.push(`sets[${index}] has an impossible load.`);
+    else if (set.load != null && set.load < 0) odd.push(`sets[${index}] has an impossible load.`);
+    if (!isFiniteOrNull(set.reps)) problems.push(`sets[${index}] has an impossible rep count.`);
+    else if (set.reps != null && (set.reps < 0 || set.reps > 200)) odd.push(`sets[${index}] has an impossible rep count.`);
+    if (set.rpe != null && (set.rpe < 1 || set.rpe > 10)) odd.push(`sets[${index}] has an RPE outside 1–10.`);
   }
-  for (const [index, day] of (data.daily || []).entries()) {
-    if (day.bodyweight != null && (day.bodyweight <= 0 || day.bodyweight > 400)) {
-      problems.push(`daily[${index}] has an impossible bodyweight.`);
-    }
-    if (day.sleepHours != null && (day.sleepHours < 0 || day.sleepHours > 24)) {
-      problems.push(`daily[${index}] has impossible sleep hours.`);
-    }
+  for (const [index, day] of recordsIn('daily')) {
+    if (day.bodyweight != null && (day.bodyweight <= 0 || day.bodyweight > 400)) odd.push(`daily[${index}] has an impossible bodyweight.`);
+    if (day.sleepHours != null && (day.sleepHours < 0 || day.sleepHours > 24)) odd.push(`daily[${index}] has impossible sleep hours.`);
+  }
+  if (oddNumbers !== 'say') problems.push(...odd);
+  else if (odd.length) {
+    warnings.push(
+      odd.length === 1
+        ? '1 number in it looks like a typing mistake. It stays as it is. You can correct it in the Log.'
+        : `${odd.length} numbers in it look like typing mistakes. They stay as they are. You can correct them in the Log.`
+    );
   }
 
   // Referential integrity: a set must belong to a session in the same archive.
-  const logIds = new Set((data.sessionLogs || []).map((log) => log.id));
-  const orphans = (data.sets || []).filter((set) => !logIds.has(set.sessionLogId));
+  const logIds = new Set(recordsIn('sessionLogs').map(([, log]) => log.id));
+  const orphans = recordsIn('sets').filter(([, set]) => !logIds.has(set.sessionLogId));
   if (orphans.length) problems.push(`${orphans.length} sets refer to a session the archive does not contain.`);
 
   // Duplicate logical sets would breach the unique index on apply.
   const keys = new Set();
-  for (const set of data.sets || []) {
+  for (const [, set] of recordsIn('sets')) {
     const key = set.logicalKey ?? `${set.sessionLogId}:${set.slotIndex}:${set.setIndex}`;
     if (keys.has(key)) problems.push(`The archive contains two copies of set ${key}.`);
     keys.add(key);
@@ -690,10 +985,27 @@ export function validateImport(parsed, { current = {} } = {}) {
     format: parsed.format,
     range: parsed.range ?? null,
     complete: policy.complete,
+    mayBeComplete: policy.mayBeComplete,
     partialBecause: policy.reasons,
+    photosLeftOut: parsed.photosLeftOut ?? 0,
     replaces: preview.filter((row) => row.mode === 'replace' && row.existing).map((row) => row.store),
     merges: preview.filter((row) => row.mode === 'merge').map((row) => row.store),
   };
+}
+
+/** What makes two rows the same photo. The note can be edited; these cannot. */
+const PHOTO_MARKS = ['dateISO', 'kind', 'originalName', 'originalBytes', 'bytes', 'width', 'height'];
+
+/** The incoming photo rows, each with the picture this phone already has for it. */
+function keepPictures(incoming, current) {
+  const marksOf = (row) => JSON.stringify(PHOTO_MARKS.map((field) => row[field] ?? null));
+  const here = new Map(current.filter((row) => row.imageBytes?.length).map((row) => [marksOf(row), row]));
+  return incoming.map((row) => {
+    const same = row.photoLeftOut ? here.get(marksOf(row)) : null;
+    if (!same) return row;
+    const { photoLeftOut, ...rest } = row;
+    return { ...rest, imageBytes: same.imageBytes, thumbBytes: same.thumbBytes ?? null };
+  });
 }
 
 /**
@@ -719,10 +1031,23 @@ export function applyImport(db, parsed, { withTransaction, request, stores = ALL
       // the same keys and nothing outside them is touched. See importModes.
       // Settings are read first: the pointers a merge keeps, and the custom
       // exercises either kind of restore merges, are the ones stored now.
+      // So are the photos, when the backup left their pictures out.
+      const current =
+        store === 'settings' || (store === 'media' && data.media.some((row) => row.photoLeftOut))
+          ? await request(handle.getAll())
+          : null;
       const rows =
-        store === 'settings' ? settingsForImport(data.settings, await request(handle.getAll()), modes.settings) : data[store];
+        store === 'settings'
+          ? settingsForImport(data.settings, current, modes.settings)
+          : current
+            ? keepPictures(data.media, current)
+            : data[store];
       if (modes[store] === 'replace') await request(handle.clear());
-      for (const row of rows) await request(handle.put(row));
+      // All rows at once. One after the other, a year of training took sixteen
+      // seconds on a slow phone, and he may well close the app before it is
+      // done. Photos do go one by one: all their bytes together may not fit.
+      if (store === 'media') for (const row of rows) await request(handle.put(row));
+      else await Promise.all(rows.map(async (row) => request(handle.put(row))));
       restored[store] = data[store].length;
     }
     return restored;
@@ -749,6 +1074,16 @@ export function verifyAgainst(parsed, snapshot) {
   const IGNORED = new Set(['imageBlob', 'photoFile', 'thumbFile']);
   const digest = (bytes) => (bytes?.length ? `bytes:${bytes.length}:${crc32(bytes)}` : null);
 
+  /*
+   * A row whose picture was left out of the backup is compared without it, and
+   * so is its row here. The picture is not in the file to be compared, and a
+   * check that fails every backup the app makes by itself is one he learns to
+   * ignore.
+   */
+  const BYTES = ['imageBytes', 'thumbBytes'];
+  const bare = ({ imageBytes, thumbBytes, photoLeftOut, ...rest }) => `without its picture ${canonical(rest)}`;
+  const inBackup = (row) => (row.photoLeftOut ? bare(row) : canonical(row));
+
   const canonical = (row) => {
     const flat = {};
     for (const [key, value] of Object.entries(row)) {
@@ -760,7 +1095,7 @@ export function verifyAgainst(parsed, snapshot) {
     // A stored `imageBytes: null` against a backup that simply omits the key is
     // the same record, and reporting it as a difference would train you to
     // ignore the one time the verification is right.
-    for (const key of ['imageBytes', 'thumbBytes']) {
+    for (const key of BYTES) {
       if (flat[key] == null) flat[key] = null;
     }
     return JSON.stringify(flat, Object.keys(flat).sort());
@@ -778,9 +1113,10 @@ export function verifyAgainst(parsed, snapshot) {
 
     // A ranged backup holds part of a store by design. Every row it has must
     // be here; the rows outside its range are not its business.
+    const leftOut = backup.some((row) => row.photoLeftOut);
     if (modes[store] === 'merge') {
-      const liveRows = new Set(live.map(canonical));
-      const missing = backup.filter((row) => !liveRows.has(canonical(row)));
+      const liveRows = new Set(live.flatMap((row) => (leftOut ? [canonical(row), bare(row)] : [canonical(row)])));
+      const missing = backup.filter((row) => !liveRows.has(inBackup(row)));
       if (missing.length) problems.push(`${store}: ${missing.length} records in the backup are not stored as they are there.`);
       continue;
     }
@@ -790,8 +1126,8 @@ export function verifyAgainst(parsed, snapshot) {
       continue;
     }
 
-    const backupRows = new Set(backup.map(canonical));
-    const different = live.filter((row) => !backupRows.has(canonical(row)));
+    const backupRows = new Set(backup.map(inBackup));
+    const different = live.filter((row) => !backupRows.has(canonical(row)) && !(leftOut && backupRows.has(bare(row))));
     if (different.length) problems.push(`${store}: ${different.length} records differ in their contents.`);
   }
 

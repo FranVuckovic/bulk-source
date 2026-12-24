@@ -36,6 +36,10 @@ import {
   requestPersistentStorage,
   storageEstimate,
   checkIntegrity,
+  countAll,
+  onCommit,
+  request,
+  withTransaction,
 } from '../js/db.js';
 
 const openAt = (env, version) =>
@@ -173,6 +177,72 @@ test('a failed write rolls the whole transaction back', async () => {
   await assert.rejects(() => put(db, 'maxes', { workingMax: 120 }));
   assert.equal(await count(db, 'maxes'), 0);
   assert.equal(await count(db, 'sessionLogs'), 1, 'the earlier write is untouched');
+});
+
+/* ── the second copy follows the database ────────────────────────────── */
+
+test('whoever follows the writes hears of each one that is stored, and of no other', async () => {
+  // The second copy of the log hangs on this. Told before the commit, it copies
+  // the log without the set; told of a write that failed, it says the log has
+  // changed when it has not.
+  const { db } = await freshDb();
+  const heard = [];
+  const stop = onCommit(({ db: from, stores }) => heard.push([from === db, ...stores]));
+  try {
+    const writing = put(db, 'daily', { dateISO: '2026-07-20', bodyweight: 80 });
+    assert.deepEqual(heard, [], 'told before it was stored');
+    await writing;
+    await withTransaction(db, ['sessionLogs', 'sets'], 'readwrite', ([logs]) => request(logs.put({ dateISO: '2026-07-20' })));
+    await getAll(db, 'daily');
+    await snapshot(db);
+    await assert.rejects(
+      withTransaction(db, 'daily', 'readwrite', () => {
+        throw new Error('refused');
+      }),
+      /refused/
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(heard, [[true, 'daily'], [true, 'sessionLogs', 'sets']]);
+  } finally {
+    stop();
+  }
+  await put(db, 'daily', { dateISO: '2026-07-21', bodyweight: 80 });
+  assert.equal(heard.length, 2, 'still told after it said stop');
+});
+
+test('a copy that fails does not make a stored set look as if it was not', async () => {
+  const { db } = await freshDb();
+  const { error } = console;
+  const said = [];
+  console.error = (...args) => said.push(args);
+  const stop = onCommit(() => {
+    throw new Error('there is no room for the copy');
+  });
+  try {
+    const id = await put(db, 'daily', { dateISO: '2026-07-20', bodyweight: 80 });
+    assert.equal((await get(db, 'daily', id)).bodyweight, 80);
+    assert.equal(said.length, 1, 'nothing about it in the console');
+  } finally {
+    stop();
+    console.error = error;
+  }
+});
+
+test('a snapshot is the log at one moment, and so is the count of it', async () => {
+  // Read store by store, a workout started in between was not in the snapshot
+  // and its first set was. A restore refuses a file like that.
+  const { db } = await freshDb();
+  const { transaction } = db;
+  let opened = 0;
+  db.transaction = (...args) => {
+    opened += 1;
+    return transaction.apply(db, args);
+  };
+  await snapshot(db);
+  assert.equal(opened, 1);
+  const counts = await countAll(db);
+  assert.equal(opened, 2);
+  assert.deepEqual(Object.keys(counts), [...ALL_STORES]);
 });
 
 test('indexes answer the queries the app actually makes', async () => {
@@ -353,7 +423,13 @@ test('persistent storage is requested and the answer reported either way', async
     },
   };
   assert.deepEqual(await requestPersistentStorage(already), { supported: true, persisted: true });
-  assert.equal(persistCalls, 0, 'no need to ask twice');
+  // One question at every start, with nothing in front of it that could skip it.
+  assert.equal(persistCalls, 1, 'Chrome is asked at every start');
+
+  // Asked at the end of a start that has already worked. A browser that throws
+  // here must not turn a running app into "Could not start".
+  const broken = { storage: { persist: async () => { throw new Error('not here'); } } };
+  assert.deepEqual(await requestPersistentStorage(broken), { supported: true, persisted: false });
 
   assert.deepEqual(await storageEstimate({}), { supported: false, usage: null, quota: null });
   assert.deepEqual(

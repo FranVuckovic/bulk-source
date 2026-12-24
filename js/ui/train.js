@@ -47,6 +47,7 @@ import { exerciseNoteHistory, recentEvidenceMax, LONG_GAP_SECONDS, bodyweightOn 
 import { rankSwaps, listedSubs, searchKey, matchesQuery, guessBasedOn, normalize } from '../library.js';
 import { cycleProgress } from '../cycle.js';
 import { questionSet } from '../plausibility.js';
+import { statusPlace } from './backups.js';
 import { daysBetween, localDate, localDateOf } from '../dates.js';
 import {
   escape,
@@ -1101,6 +1102,7 @@ export function view(ctx) {
     : `Picked manually · next up is ${escape(state.position.nextSessionId)}`;
 
   return `
+  ${statusPlace(state)}
   <div class="picker">${state.plan.meta.rotationOrder
     .map(
       (id) =>

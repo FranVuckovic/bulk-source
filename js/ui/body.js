@@ -10,6 +10,7 @@ import { rollingMean, gainRateVerdict, bodyweightSeries } from '../analytics.js'
 import { checkWeighIn, checkTape } from '../plausibility.js';
 import { preparePhoto, imageUrl, releaseImageUrl, formatBytes } from '../photos.js';
 import { escape, fmtLoad, fmtNum, toDisplay, section, openSheet, closeSheet, parseNumber, questionSheet, questionFmt } from './components.js';
+import { fileNote } from './backups.js';
 
 /*
  * Sites are only ever ADDED to this list, never removed and never renamed.
@@ -162,6 +163,9 @@ const field = (id, label, value, { step = '0.1', type = 'number', placeholder = 
    Photos
    ═══════════════════════════════════════════════════════════════════════ */
 
+/** False for a photo that came back from a copy without its picture. */
+const hasPicture = (photo) => !photo.photoLeftOut;
+
 /**
  * The gallery, newest first, drawn from stored thumbnails.
  *
@@ -176,7 +180,7 @@ function gallery(state, photos) {
   const comparing = state.compare != null;
   const chosen = new Set(state.compare || []);
 
-  const tiles = [...photos]
+  const tiles = (comparing ? photos.filter(hasPicture) : [...photos])
     .sort((a, b) => b.dateISO.localeCompare(a.dateISO))
     .slice(0, 24)
     .map((photo) => {
@@ -389,11 +393,10 @@ export function view(ctx) {
     photos.length ? `${photos.length} photo${photos.length === 1 ? '' : 's'}` : '',
     `<div class="card">${gallery(state, photos)}
       <div class="mini"><button data-act="add-photo">+ Add photos</button>${
-        photos.length >= 2
+        photos.filter(hasPicture).length >= 2
           ? `<button data-act="compare-photos">${state.compare?.length ? 'Cancel compare' : 'Compare two'}</button>`
           : ''
       }</div>
-      <input type="file" id="photo-input" accept="image/*" multiple hidden data-act-file="photo">
       <p class="hint">Stored in the app: rotated upright from the photo's own orientation flag, resized to 1280 px
       on the long edge and re-encoded to about ${formatBytes(260 * 1024)} each, with a small thumbnail beside it so
       a full gallery does not have to decode every full-size image. The originals are never kept — there is no point
@@ -401,7 +404,7 @@ export function view(ctx) {
       bigger screen.${
         photos.length
           ? ` <b>${photos.length} check-in${photos.length === 1 ? '' : 's'}</b> using about ${formatBytes(
-              photos.reduce((total, p) => total + (p.bytes || p.imageBytes?.length || 0), 0)
+              photos.filter(hasPicture).reduce((total, p) => total + (p.bytes || p.imageBytes?.length || 0), 0)
             )}.`
           : ''
       }</p></div>`,
@@ -542,7 +545,7 @@ export const actions = {
         row.bodyfatPct != null ? `${row.bodyfatPct}% body fat` : null,
         row.sleepHours != null ? `${row.sleepHours} h sleep` : null,
         scaleLabel(row),
-      ]);
+      ], { extra: fileNote(ctx.state) });
     }));
   },
 
@@ -671,7 +674,7 @@ export const actions = {
     const url = imageUrl(`f${photo.id}`, photo.imageBytes, photo.imageType);
 
     openSheet(`<div class="ttl">${escape(shortDate(photo.dateISO))}</div>
-      ${url ? `<img src="${url}" alt="Physique check-in from ${escape(photo.dateISO)}" style="width:100%;border-radius:12px;margin:12px 0 6px">` : '<p style="text-align:center;margin:16px 0">This entry has no image stored.</p>'}
+      ${url ? `<img src="${url}" alt="Physique check-in from ${escape(photo.dateISO)}" style="width:100%;border-radius:12px;margin:12px 0 6px">` : '<p style="text-align:center;margin:16px 0">This entry has no image stored. A zip you exported may have it: bring it in, and the picture comes back.</p>'}
       <p class="hint" style="text-align:center;margin:0 0 4px">${escape(photo.dateISO)}${
         photo.note ? ` · ${escape(photo.note)}` : ''
       }${photo.width ? ` · ${photo.width}×${photo.height}` : ''}${
@@ -795,7 +798,7 @@ function savedSheet(title, lines, { extra = '' } = {}) {
       .map(escape)
       .join(' \u00b7 ')}</p>
     ${extra}
-    <p class="hint" style="text-align:center">Stored on this device. It is in the Log now, and in your next backup.</p>
+    <p class="hint" style="text-align:center">Stored on this device. It is in the Log now.</p>
     <button class="big mt" data-act="sheet-close">Done</button>`);
 }
 

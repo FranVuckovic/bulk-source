@@ -191,3 +191,14 @@ that did not exist when this happened.
 
 Log → Backups → *Export a zip*. Five taps of typing is not much to lose, but a
 backup before a repair costs one tap and means the repair itself is reversible.
+
+---
+
+## The database itself can go
+
+Everything above is about the app writing over something. In `v2.30.0` came the
+loss that no write rule can stop: Chrome deletes the whole database when the
+phone is low on space. What stands in the way of that is described under "v2.30
+addendum" in `v2-status.md`.
+
+`test/lost-log.test.js` and `test/backup-wiring.test.js`.

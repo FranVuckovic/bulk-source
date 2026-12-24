@@ -821,7 +821,9 @@ test('L7: boot calls the validator before the database is opened (wiring)', () =
   const boot = app.slice(app.indexOf('async function boot()'));
   const validated = boot.search(/assertPlansValid\(\w+\)/);
   assert.ok(validated > 0, 'boot does not validate the plans');
-  assert.ok(validated < boot.indexOf('openDatabase()'), 'the plans are validated after the database is opened');
+  const opened = boot.indexOf('await openLog()');
+  assert.ok(opened > 0, 'boot does not open the log');
+  assert.ok(validated < opened, 'the plans are validated after the database is opened');
 });
 
 test('L7: app.js imports nothing it does not use (grep evidence for the removals)', () => {

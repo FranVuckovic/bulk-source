@@ -400,7 +400,107 @@ Reproduced in Chromium against the real database: two weigh-ins, delete one
 restorable. The cause was duplication, so the fix is one shared `reloadDated`
 rather than a fourth copy of the filter.
 
+## v2.30.0 — the log was gone and nothing said so
+
+1057 tests, 0 failing. Then driven in a real Chromium at 360 × 740, light and
+dark, with the project's own invented history (69 workouts, 1,814 sets):
+
+- **Deleted on disk between two starts.** The app asked instead of opening
+  empty. "Put it back" restored every store row for row, pictures aside.
+- **Deleted under the open page, three sets into a workout.** Noticed within a
+  second, the last set was in the copy, and the workout went on in the same
+  session. Chrome closes the connection *before* it has finished deleting, and
+  refuses to open the database until then. The first version of the check asked
+  once, got no answer and carried on. It asks again now, and the pretend
+  database in the tests behaves the same way.
+- **Start empty, train once, add the older copy.** The one workout did not
+  replace the copy with 69. Afterwards there were 70, and rotation 1 of the new
+  log had moved behind the last one of the old.
+- **The file from that phone, brought into one with three other workouts.** 73
+  workouts, integrity check clean. The same file again: nothing to add.
+- **Working maxes without a time stopped every import**, found by doing the
+  above with the sample data. A test now takes every field out of every store in
+  turn, and a file that still cannot be added can be restored.
+- **An update from v2.29.0 through the service worker** asked nothing, made the
+  first copy by itself, and started offline.
+- Also: no room for a copy, a database that cannot be opened, demo mode, and
+  "Erase everything", after which the next start asks nothing.
+
+Then three testers who had not written it tried to break it, one of them with a
+disk so small that Chrome cleaned up by itself. What they found, and what is
+different since:
+
+- **Chrome deletes the service worker together with the log.** The page took that
+  for an update and loaded itself again, and the sets since the last copy were
+  only in that page. It stays open now, and puts the worker back.
+- **One mistyped number made every later backup useless.** 75 hours of sleep were
+  stored without a question, and the import refused the whole file for them. An
+  odd number is named now and does not stop a restore. Every file is read back
+  when it is made, and one that this app would refuse does not count.
+- **"Start empty", "Delete that copy" and "Replace everything" trusted a
+  download.** Refused by the browser, it was the end of that log. Where the file
+  is all that is left, they wait now until he has seen it.
+- **"Session 3 was deleted" could mean another session 3.** After a restore the
+  numbers start again. A deletion now says which record it was about.
+- **A second open page undid "Erase everything".** It found the log gone and wrote
+  its own back into the second copy.
+- **A full phone was told "QuotaExceededError".** The words say what to do now.
+- **Every set took longer with every weigh-in.** The averages were worked out
+  again for each row on the screen. Not new, and noticed because it was measured.
+
+Then four more, on the build with those repairs. One let a program tap at random
+on the pretend phone and looked for every logged number after each step, one went
+from version to version and back, one read the code, and one used it like its
+owner, also on a disk without a free byte. What is different since:
+
+- **Emptying the bin could destroy a set that was in the log.** The screen still
+  had the bin from before that set was logged again. It is read from the database
+  now, at that moment.
+- **"Restore from a file" was the end of what only the copy had:** a niggle, a new
+  max, a corrected set. That copy is set aside and offered on Train.
+- **An exercise of his own, added seconds before the loss, kept Bulk from
+  starting.** It comes back with its name.
+- **Adding a backup during a workout could change that workout.** It got another
+  plan, or a rotation in which the session has other exercises, and a set he had
+  done stood under one of those. Adding waits now until the workout is finished,
+  unless the backup already has the end of it.
+- **A backup that took him long to find was ignored,** because the screen had
+  been drawn again in the meantime.
+- **On a phone without a free byte he read Chrome's words,** or "Close Bulk", which
+  can cost the second copy as well. Now making room comes first.
+- **The offline part was put back once, or not at all without a signal.** It is
+  tried again when there is one.
+- **The older versions cannot read the new files.** See "Going back from v2.30.0"
+  in `PUBLISHING.md`.
+
+One more went through those repairs, and two of them had faults of their own. A
+backup in which the open workout was finished had to wait for it too, and whoever
+discarded the workout then had it in the bin. And after a loss with pictures an
+older copy was offered that had nothing new in it. Both are repaired.
+
+A really full disk was tried again after that: Chrome deleted four logs out of
+five during a workout, all four came back with every confirmed set, and the one
+with a bookmark was not touched.
+
+What that cannot show: whether Chrome on the phone says yes to protecting the
+log, and what an app does with the file it is sent. Both were answered by the
+test.
+
+**If Chrome is killed within about a minute after a clean-up,** the sets of that
+minute are lost. It writes localStorage to the disk only that often. Its source
+says that Chrome on Android also writes it when the app is left or the screen goes
+off. That was not seen on a phone.
+
+**What the random taps still find.** When the phone's clock is set back by hours, a
+deletion can count as older than the change before it. And when Chrome allows no
+second copy at all, a workout in the bin comes back without its sets.
+
 ## Known limits
+
+**The second copy is in the same browser.** It survives Chrome's clean-up. It
+does not survive a lost phone, "Clear browsing data" or removing the app with
+its data, and Chrome can lose it when it starts on a phone without a free byte.
+The files and "Send a copy" are for that.
 
 **The sample data is not real training.** Loads follow the plan's own
 prescriptions with a fixed growth rate and no bad days, so the trend lines are
